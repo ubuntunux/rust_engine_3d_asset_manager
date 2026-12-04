@@ -30,8 +30,10 @@ class UnityAssetParser(AssetParser):
     def extract_guid(filepath: Path):
         if filepath.exists():
             meta_filepath = filepath.with_suffix(f'{filepath.suffix}.meta')
-            metadata = YAML.load_yaml(meta_filepath)
-            return metadata.get_child('guid').get_value()
+            if meta_filepath.exists():
+                metadata = YAML.load_yaml(meta_filepath)
+                if metadata is not None and metadata.get_child('guid') is not None:
+                    return metadata.get_child('guid').get_value()
         return ''
 
     @staticmethod

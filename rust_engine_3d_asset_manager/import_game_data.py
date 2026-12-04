@@ -33,7 +33,8 @@ class AssetImportManager:
     def initialize(self):
         self.load_asset_catalogs()
         self.load_asset_metadata()
-        self._asset_descriptor_manager.process()
+        if self._asset_descriptor_manager is not None:
+            self._asset_descriptor_manager.process()
 
     def get_asset_type_and_name_from_asset_path(self, target_asset_path):
         for asset_type_name, asset_catalog_name in self._asset_catalog_name_type_map.items():
