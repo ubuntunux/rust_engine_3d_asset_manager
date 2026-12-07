@@ -196,7 +196,7 @@ class AssetExportManager:
                                     if os.path.exists(image_external_filepath):
                                         src_modified_time = os.path.getmtime(image_external_filepath)
                                         dst_modified_time = os.path.getmtime(image_filepath) if os.path.exists(image_filepath) else 0
-                                        if dst_modified_time < src_modifed_time:
+                                        if dst_modified_time < src_modified_time:
                                             self.copy_file('export texture', image_external_filepath, image_filepath)
                         elif 'RGB' == node.type:
                             material_parameters[node.label] = list(node.outputs[0].default_value)
@@ -364,7 +364,7 @@ class AssetExportManager:
                     else:
                         __logger__.error(f'not implemented asset type {(child.name, child_asset_info.asset_type_name)}')
                 else:
-                    __logger__.error(f'not implemented asset type {(child.name, child_asset_info.asset_type_name)}')
+                    __logger__.error(f'not implemented empty instance_type {(child.name, child.instance_type)}')
             else:
                 __logger__.error(f'not implemented object type {(child.name, child.type)}')
         return game_scene_data
@@ -439,7 +439,7 @@ class AssetExportManager:
                     else:
                         __logger__.error(f'not implemented asset type {(child.name, child_asset_info.asset_type_name)}')
                 else:
-                    __logger__.error(f'not implemented asset type {(child.name, child_asset_info.asset_type_name)}')
+                    __logger__.error(f'not implemented empty instance_type {(child.name, child.instance_type)}')
             else:
                 __logger__.error(f'not implemented object type {(child.name, child.type)}')
         return scene_data
