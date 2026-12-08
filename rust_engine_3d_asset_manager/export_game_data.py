@@ -302,13 +302,13 @@ class AssetExportManager:
                     bounding_box['_min'] = self.convert_axis(pos_min)
                     bounding_box['_max'] = self.convert_axis(pos_max)
                 elif obj.name.startswith('SOCKET_'):
-                    if obj.parent and obj.parent_type == 'BONE':
-                        sockets[obj.name] = OrderedDict({
-                            '_parent_bone': obj.parent_bone,
-                            '_position': self.convert_asset_location(obj),
-                            '_rotation': self.convert_asset_rotation(obj),
-                            '_scale': self.convert_asset_scale(obj)
-                        })
+                    parent_bone = obj.parent_bone if (obj.parent and obj.parent_type == 'BONE') else ""
+                    sockets[obj.name] = OrderedDict({
+                        '_parent_bone': parent_bone,
+                        '_position': self.convert_asset_location(obj),
+                        '_rotation': self.convert_asset_rotation(obj),
+                        '_scale': self.convert_asset_scale(obj)
+                    })
 
             # model transform
             for (model_obj, mesh_obj) in zip(mesh_collection.objects, mesh_data.objects):
