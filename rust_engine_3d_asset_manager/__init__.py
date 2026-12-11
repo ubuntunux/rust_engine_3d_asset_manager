@@ -89,6 +89,9 @@ class AssetManagerPanel(bpy.types.Panel):
         column.prop(context.scene, "asset_library_name", text='')
         column.label(text='Import Asset Descriptor Path')
         column.prop(context.scene, "asset_descriptor_path", text='')
+        column.prop(context.scene, "export_skip_mesh_for_animations")
+        if context.collection is not None:
+            column.prop(context.collection, "export_mesh_mode", text='Collection Mesh Export')
         column.operator("object.asset_import_panel", text='import assets')
         column.operator("object.asset_export_panel", text='export assets')
 
@@ -102,10 +105,13 @@ def initialize():
     # config file
     config = {
         'asset_library_name': default_asset_library_name,
-        'asset_descriptor_path': ''
+        'asset_descriptor_path': '',
+        'export_skip_mesh_for_animations': True,
     }
     if config_filepath.exists():
-        config = eval(config_filepath.read_text())
+        loaded_config = eval(config_filepath.read_text())
+        if isinstance(loaded_config, dict):
+            config.update(loaded_config)
     else:
         config_filepath.write_text(str(config))
 
@@ -122,15 +128,35 @@ def initialize():
         subtype='DIR_PATH'
     )
 
+    bpy.types.Scene.export_skip_mesh_for_animations = bpy.props.BoolProperty(
+        name='Skip Mesh for Animations',
+        description="In AUTO mode, export only Armature/skins/animations when exporting animated non-base mesh assets.",
+        default=bool(config.get('export_skip_mesh_for_animations', True))
+    )
+
+    bpy.types.Collection.export_mesh_mode = bpy.props.EnumProperty(
+        name='Export Mesh Mode',
+        description="Control whether mesh geometry is included when exporting this asset collection to glTF.",
+        items=[
+            ('AUTO', 'Auto', 'Include mesh for static/T-pose/base/model-referenced assets; skip mesh for animation-only assets'),
+            ('INCLUDE_MESH', 'Include Mesh', 'Always include mesh geometry in glTF export'),
+            ('ANIM_ONLY', 'Animation Only', 'Export armature and animations only (exclude mesh geometry)'),
+        ],
+        default='AUTO'
+    )
+
 def close():
     config = {
         'asset_library_name': bpy.context.scene.asset_library_name,
-        'asset_descriptor_path': bpy.context.scene.asset_descriptor_path
+        'asset_descriptor_path': bpy.context.scene.asset_descriptor_path,
+        'export_skip_mesh_for_animations': bpy.context.scene.export_skip_mesh_for_animations,
     }
     config_filepath.write_text(str(config))
 
     del bpy.types.Scene.asset_library_name
     del bpy.types.Scene.asset_descriptor_path
+    del bpy.types.Scene.export_skip_mesh_for_animations
+    del bpy.types.Collection.export_mesh_mode
 
 def register():
     bpy.utils.register_class(AssetImportPanel)

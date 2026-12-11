@@ -82,6 +82,68 @@ class AssetExportManager:
         self.asset_library = bpy.context.preferences.filepaths.asset_libraries.get(library_name)
         self.external_path = os.path.normpath(self.asset_library.path)
         self.resource_path = os.path.split(self.external_path)[0]
+        self.model_referenced_meshes = self._collect_model_referenced_meshes()
+
+    def _collect_model_referenced_meshes(self):
+        referenced = set()
+        models_dir = Path(self.resource_path, 'models')
+        if not models_dir.exists():
+            return referenced
+        for model_filepath in models_dir.rglob('*.model'):
+            try:
+                data = json.loads(model_filepath.read_text(encoding='utf-8'))
+                mesh_path = data.get('_mesh', '')
+                if mesh_path:
+                    referenced.add(mesh_path.replace('\\', '/'))
+            except Exception:
+                continue
+        return referenced
+
+    def _has_armature_animation(self, armature_obj):
+        anim_data = armature_obj.animation_data
+        if anim_data is None:
+            return False
+        if anim_data.action is not None:
+            return True
+        if anim_data.nla_tracks:
+            for track in anim_data.nla_tracks:
+                if len(track.strips) > 0:
+                    return True
+        return False
+
+    def _is_base_mesh_by_naming(self, asset_info):
+        asset_name = asset_info.asset_name
+        parent_name = Path(asset_info.asset_namepath.replace('\\', '/')).parent.name
+        return asset_name == 'base' or (bool(parent_name) and asset_name == parent_name)
+
+    def _should_skip_mesh_on_export(self, asset, asset_info, force_include_mesh=False):
+        object_list = []
+        collect_object(asset, object_list)
+        armatures = [obj for obj in object_list if obj.type == 'ARMATURE']
+        meshes = [obj for obj in object_list if obj.type == 'MESH']
+        if force_include_mesh or not armatures or not meshes:
+            return (False, armatures, 'normal')
+
+        mode = getattr(asset, 'export_mesh_mode', 'AUTO')
+        if mode == 'INCLUDE_MESH':
+            return (False, armatures, 'collection override INCLUDE_MESH')
+        if mode == 'ANIM_ONLY':
+            return (True, armatures, 'collection override ANIM_ONLY')
+
+        if not getattr(bpy.context.scene, 'export_skip_mesh_for_animations', True):
+            return (False, armatures, 'global toggle disabled')
+
+        has_anim = any(self._has_armature_animation(arm) for arm in armatures)
+        if not has_anim:
+            return (False, armatures, 't-pose (no action/NLA)')
+
+        normalized_namepath = asset_info.asset_namepath.replace('\\', '/')
+        if self._is_base_mesh_by_naming(asset_info):
+            return (False, armatures, 'base naming rule')
+        if normalized_namepath in self.model_referenced_meshes:
+            return (False, armatures, 'referenced by .model')
+
+        return (True, armatures, 'animated non-base mesh')
 
     def convert_axis(self, axis):
         return [axis[0], axis[2], axis[1]]
@@ -208,16 +270,36 @@ class AssetExportManager:
                 self.write_to_file('export material_instance', material_instance_info, export_filepath)
         return material_instance_name_paths
 
-    def export_selected_meshes(self, asset, asset_info):
-        # export material instance
-        self.export_material_instance(asset_info, asset)
+    def export_selected_meshes(self, asset, asset_info, force_include_mesh=False):
+        skip_mesh, armatures, reason = self._should_skip_mesh_on_export(
+            asset, asset_info, force_include_mesh=force_include_mesh
+        )
+
+        # export material instance (not needed for animation-only armature exports)
+        if not skip_mesh:
+            self.export_material_instance(asset_info, asset)
 
         export_filepath = asset_info.get_asset_filepath(self.resource_path, '.gltf')
 
+        temp_linked_armatures = []
+        prev_selected = []
+        prev_active = None
         try:
             export_dirpath = os.path.split(export_filepath)[0]
             if not os.path.exists(export_dirpath):
                 os.makedirs(export_dirpath)
+
+            if skip_mesh:
+                prev_selected = list(bpy.context.selected_objects)
+                prev_active = bpy.context.view_layer.objects.active
+                bpy.ops.object.select_all(action='DESELECT')
+                scene_objects = set(bpy.context.scene.collection.objects)
+                for arm in armatures:
+                    if arm not in scene_objects:
+                        bpy.context.scene.collection.objects.link(arm)
+                        temp_linked_armatures.append(arm)
+                    arm.select_set(True)
+                bpy.context.view_layer.objects.active = armatures[0]
 
             bpy.ops.export_scene.gltf(
                 filepath=export_filepath,
@@ -238,10 +320,60 @@ class AssetExportManager:
                 export_anim_single_armature=False,
                 export_reset_pose_bones=True
             )
-            __logger__.info(f'export_selected_meshes {asset_info.asset_namepath}: {export_filepath}')
+            if skip_mesh:
+                __logger__.info(f'[ANIM_ONLY] export_selected_meshes (skip mesh: {reason}) {asset_info.asset_namepath}: {export_filepath}')
+            else:
+                __logger__.info(f'export_selected_meshes ({reason}) {asset_info.asset_namepath}: {export_filepath}')
         except:
             __logger__.error(traceback.format_exc())
             raise
+        finally:
+            if skip_mesh:
+                for arm in temp_linked_armatures:
+                    if arm.name in bpy.context.scene.collection.objects:
+                        bpy.context.scene.collection.objects.unlink(arm)
+                bpy.ops.object.select_all(action='DESELECT')
+                for obj in prev_selected:
+                    if obj and obj.name in bpy.context.view_layer.objects:
+                        obj.select_set(True)
+                if prev_active and prev_active.name in bpy.context.view_layer.objects:
+                    bpy.context.view_layer.objects.active = prev_active
+
+    def _ensure_model_mesh_exported_with_geometry(self, mesh_data, mesh_asset_info):
+        mesh_gltf_path = mesh_asset_info.get_asset_filepath(self.resource_path, '.gltf')
+        if not os.path.exists(mesh_gltf_path):
+            return
+        try:
+            with open(mesh_gltf_path, 'r', encoding='utf-8') as f:
+                gltf_data = json.load(f)
+        except Exception:
+            return
+        if gltf_data.get('meshes'):
+            return
+
+        __logger__.warning(
+            f'model mesh {mesh_asset_info.asset_namepath} has no meshes in {mesh_gltf_path}; re-exporting with geometry'
+        )
+        prev_selected = list(bpy.context.selected_objects)
+        prev_active = bpy.context.view_layer.objects.active
+        temp_empty = bpy.data.objects.new(mesh_data.name, None)
+        temp_empty.instance_type = 'COLLECTION'
+        temp_empty.instance_collection = mesh_data
+        temp_empty.location = [0, 0, 0]
+        try:
+            bpy.context.scene.collection.objects.link(temp_empty)
+            bpy.ops.object.select_all(action='DESELECT')
+            temp_empty.select_set(True)
+            bpy.context.view_layer.objects.active = temp_empty
+            self.export_selected_meshes(mesh_data, mesh_asset_info, force_include_mesh=True)
+        finally:
+            bpy.data.objects.remove(temp_empty, do_unlink=True)
+            bpy.ops.object.select_all(action='DESELECT')
+            for obj in prev_selected:
+                if obj and obj.name in bpy.context.view_layer.objects:
+                    obj.select_set(True)
+            if prev_active and prev_active.name in bpy.context.view_layer.objects:
+                bpy.context.view_layer.objects.active = prev_active
 
     def export_models(self, asset, asset_info):
         __logger__.info(f'export_models: {asset_info.asset_namepath}')
@@ -257,6 +389,8 @@ class AssetExportManager:
 
             mesh_asset_info = AssetInfo(mesh_data)
             mesh_path = mesh_asset_info.asset_namepath
+            self.model_referenced_meshes.add(mesh_path.replace('\\', '/'))
+            self._ensure_model_mesh_exported_with_geometry(mesh_data, mesh_asset_info)
             is_render_camera = True
             is_render_shadow = True
 
