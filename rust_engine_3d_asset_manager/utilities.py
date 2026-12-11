@@ -106,22 +106,9 @@ def save_as(filepath):
         os.makedirs(filepath.parent.as_posix())
     bpy.ops.wm.save_as_mainfile(filepath=filepath.as_posix())
 
-def open_text_file_in_blender_editor(filepath):
-    filepath = Path(filepath)
-    if filepath.name in bpy.data.texts:
-        text_data_block = bpy.data.texts[filepath.name]
-    else:
-        text_data_block = bpy.data.texts.load(filepath.as_posix())
-    for window in bpy.context.window_manager.windows:
-        for area in window.screen.areas:
-            if area.type == 'TEXT_EDITOR':
-                if hasattr(area.spaces.active, 'text'):
-                    area.spaces.active.text = text_data_block
-                    bpy.context.window.screen = window.screen
-                    bpy.context.area = area
-                    return
-
 def switch_to_scripting_workspace(workspace_name):
+    if bpy.context.window is None:
+        return
     scripting_workspace = None
     for workspace in bpy.data.workspaces:
         # workspaces: 'Layout', 'Scripting'
@@ -133,6 +120,8 @@ def switch_to_scripting_workspace(workspace_name):
         bpy.context.window.workspace = scripting_workspace
 
 def open_text_file_in_blender_editor(filepath, use_fake_user=True):
+    if bpy.context.window is None:
+        return
     filepath = Path(filepath)
     if filepath.name in bpy.data.texts:
         text_data_block = bpy.data.texts[filepath.name]

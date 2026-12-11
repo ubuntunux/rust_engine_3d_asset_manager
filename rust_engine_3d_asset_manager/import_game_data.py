@@ -115,7 +115,10 @@ class AssetImportManager:
                             asset_metadata_in_files[filepath].append(asset_metadata)
 
         # update asset metadata
-        for filepath in self._asset_metadata_filepath.parent.glob('**/*.blend'):
+        external_root = self._asset_metadata_filepath.parent
+        for filepath in external_root.glob('**/*.blend'):
+            if 'source_assets' in filepath.relative_to(external_root).parts:
+                continue
             if filepath in asset_metadata_in_files:
                 continue
 

@@ -1,3 +1,4 @@
+import ast
 import os
 from pathlib import Path
 import traceback
@@ -28,7 +29,9 @@ logger = utilities.create_logger(
 config_filepath = Path(__file__).with_name('config.ini')
 
 def import_or_export_assets(is_import):
-    bpy.context.window.cursor_set('WAIT')
+    window = bpy.context.window
+    if window is not None:
+        window.cursor_set('WAIT')
     try:
         asset_descriptor_manager = None
         if is_import:
@@ -53,6 +56,9 @@ def import_or_export_assets(is_import):
     except:
         logger.info(traceback.format_exc())
         raise
+    finally:
+        if window is not None:
+            window.cursor_set('DEFAULT')
     logger.info('FINISHED')
     utilities.open_text_file_in_blender_editor(logger._filepath, use_fake_user=False)
 
@@ -109,7 +115,7 @@ def initialize():
         'export_skip_mesh_for_animations': True,
     }
     if config_filepath.exists():
-        loaded_config = eval(config_filepath.read_text())
+        loaded_config = ast.literal_eval(config_filepath.read_text())
         if isinstance(loaded_config, dict):
             config.update(loaded_config)
     else:

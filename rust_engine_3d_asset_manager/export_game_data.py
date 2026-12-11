@@ -11,17 +11,19 @@ from collections import OrderedDict
 from enum import Enum
 from pathlib import Path
 from mathutils import Vector
-from .asset_descriptor import AssetTypeCatalogNames, AssetExts, AssetMetadata, AssetExportPriority
+from .asset_descriptor import AssetTypeCatalogNames, AssetExts, AssetMetadata, AssetExportPriority, AssetTypes
 from . import utilities
 
 __logger__ = None
 
 def get_bound(collection):    
-    m = sys.float_info.min
+    meshes = [obj for obj in collection.objects if obj.type == 'MESH']
+    if not meshes:
+        return (Vector((0.0, 0.0, 0.0)), Vector((0.0, 0.0, 0.0)))
+    m = -sys.float_info.max
     M = sys.float_info.max
     pos_min = Vector((M,M,M))
     pos_max = Vector((m,m,m))
-    meshes = [obj for obj in collection.objects if obj.type == 'MESH']
     for mesh in meshes:
         for v in mesh.bound_box:
             pos = mesh.matrix_world @ Vector(v)
@@ -60,8 +62,8 @@ class AssetInfo:
         self.asset_library_name = tokens[0]
         self.asset_type_name = tokens[1]
         self.asset_relative_path = '/'.join(tokens[1:])
-        self.asset_namepath = os.path.join('/'.join(tokens[2:]), self.asset_name)
-        self.asset_fullpath = os.path.join(self.asset_relative_path, self.asset_name)
+        self.asset_namepath = os.path.join('/'.join(tokens[2:]), self.asset_name).replace('\\', '/')
+        self.asset_fullpath = os.path.join(self.asset_relative_path, self.asset_name).replace('\\', '/')
 
     def __str__(self):
         return str(self.__dict__)
@@ -241,20 +243,26 @@ class AssetExportManager:
                 for node in material_instance.node_tree.nodes:
                     if node.label:
                         if 'TEX_IMAGE' == node.type:
+                            if node.image is None:
+                                __logger__.warning(f'missing image on TEX_IMAGE node {node.name} (label={node.label}) in {material_instance.name}')
+                                continue
                             # gather texture parameter
                             image_filepath = node.image.filepath.replace('\\', '/')
                             if image_filepath:
                                 tokens = image_filepath.split('/')
+                                if 'textures' not in tokens:
+                                    __logger__.warning(f'texture path missing "textures" segment: {image_filepath} in {material_instance.name}')
+                                    continue
                                 textures_index = tokens.index('textures')
                                 image_relative_filepath = os.path.join(*tokens[textures_index:])
                                 image_filepath = os.path.abspath(os.path.join(self.resource_path, image_relative_filepath))
-                                image_namepath = os.path.splitext(os.path.relpath(image_filepath, texture_dirpath))[0]
+                                image_namepath = os.path.splitext(os.path.relpath(image_filepath, texture_dirpath))[0].replace('\\', '/')
                                 material_parameters[node.label] = image_namepath
 
                                 # export texture
                                 EXPORT_TEXTURES = False
                                 if EXPORT_TEXTURES:
-                                    image_external_filepath = os.path.abspath(os.path.join(self.external_path, ))
+                                    image_external_filepath = os.path.abspath(os.path.join(self.external_path, image_relative_filepath))
                                     if os.path.exists(image_external_filepath):
                                         src_modified_time = os.path.getmtime(image_external_filepath)
                                         dst_modified_time = os.path.getmtime(image_filepath) if os.path.exists(image_filepath) else 0
@@ -274,6 +282,9 @@ class AssetExportManager:
         skip_mesh, armatures, reason = self._should_skip_mesh_on_export(
             asset, asset_info, force_include_mesh=force_include_mesh
         )
+        object_list = []
+        collect_object(asset, object_list)
+        has_any_animation = any(self._has_armature_animation(obj) for obj in object_list)
 
         # export material instance (not needed for animation-only armature exports)
         if not skip_mesh:
@@ -312,9 +323,9 @@ class AssetExportManager:
                 export_tangents=True,
                 export_materials='NONE',
                 export_skins=True,
-                export_animations=True,
+                export_animations=has_any_animation,
                 export_force_sampling=True,
-                export_bake_animation=True,
+                export_bake_animation=has_any_animation,
                 export_optimize_animation_size=False,
                 export_optimize_animation_keep_anim_armature=True,
                 export_anim_single_armature=False,
@@ -323,7 +334,7 @@ class AssetExportManager:
             if skip_mesh:
                 __logger__.info(f'[ANIM_ONLY] export_selected_meshes (skip mesh: {reason}) {asset_info.asset_namepath}: {export_filepath}')
             else:
-                __logger__.info(f'export_selected_meshes ({reason}) {asset_info.asset_namepath}: {export_filepath}')
+                __logger__.info(f'export_selected_meshes ({reason}, anim={has_any_animation}) {asset_info.asset_namepath}: {export_filepath}')
         except:
             __logger__.error(traceback.format_exc())
             raise
@@ -444,8 +455,17 @@ class AssetExportManager:
                         '_scale': self.convert_asset_scale(obj)
                     })
 
-            # model transform
-            for (model_obj, mesh_obj) in zip(mesh_collection.objects, mesh_data.objects):
+            # model transform (match override objects to their reference mesh objects safely)
+            matched_pairs = []
+            for model_obj in mesh_collection.objects:
+                ref_obj = model_obj.override_library.reference if model_obj.override_library else None
+                if ref_obj is None:
+                    ref_obj = mesh_data.objects.get(model_obj.name)
+                if ref_obj is not None:
+                    matched_pairs.append((model_obj, ref_obj))
+            if not matched_pairs:
+                matched_pairs = list(zip(mesh_collection.objects, mesh_data.objects))
+            for (model_obj, mesh_obj) in matched_pairs:
                 if mesh_obj.parent is None:
                     mesh_location = self.convert_asset_location(mesh_obj)
                     mesh_rotation = self.convert_asset_rotation(mesh_obj)
@@ -455,7 +475,10 @@ class AssetExportManager:
                     model_scale = self.convert_asset_scale(model_obj)
                     position = [model_location[0] - mesh_location[0], model_location[1] - mesh_location[1], model_location[2] - mesh_location[2]]
                     rotation = [model_rotation[0] - mesh_rotation[0], model_rotation[1] - mesh_rotation[1], model_rotation[2] - mesh_rotation[2]]
-                    scale = [model_scale[0] / mesh_scale[0], model_scale[1] / mesh_scale[1], model_scale[2] / mesh_scale[2]]
+                    scale = [
+                        model_scale[i] / mesh_scale[i] if abs(mesh_scale[i]) > 1e-8 else 1.0
+                        for i in range(3)
+                    ]
                     is_render_camera = model_obj.visible_camera
                     is_render_shadow = model_obj.visible_shadow
                     break
@@ -611,6 +634,8 @@ class AssetExportManager:
         for key in property_asset.keys():
             if key not in property_asset.bl_rna.properties:
                 property_value = property_asset[key]
+                if property_value is None:
+                    continue
                 property_type = type(property_value)
                 if key == '_item_effects':
                     effects = self.parse_item_effects_property(key, property_value)
@@ -689,7 +714,8 @@ class AssetExportManager:
         collect_object(child_asset, object_list)
         for child_object in object_list:
             if child_object.instance_collection is None or child_object.instance_collection.asset_data is None:
-                __logger__.info(f'none child_object: {child_object.name, child_object.instance_collection}')
+                __logger__.warning(f'skipping invalid child_object: {child_object.name, child_object.instance_collection}')
+                continue
             child_object_info = AssetInfo(child_object.instance_collection)
             asset_container[child_object.name] = OrderedDict({
                 asset_data_name: child_object_info.asset_namepath,
@@ -788,17 +814,30 @@ class AssetExportManager:
 
     def export_selected_assets(self):
         bpy.ops.outliner.orphans_purge(do_local_ids=True, do_linked_ids=True, do_recursive=True)
-        #bpy.ops.object.select_all(action='SELECT')
-        selected_objects = bpy.context.selected_objects
+        selected_objects = list(bpy.context.selected_objects)
+        prev_active = bpy.context.view_layer.objects.active
         __logger__.info(f">>> export_assets: {selected_objects}")
-        for asset in selected_objects:
+        try:
+            for asset in selected_objects:
+                prev_location = asset.location.copy()
+                bpy.ops.object.select_all(action='DESELECT')
+                asset.select_set(True)
+                bpy.context.view_layer.objects.active = asset
+                asset.location = [0, 0, 0]
+                try:
+                    if 'EMPTY' == asset.type and 'COLLECTION' == asset.instance_type:
+                        self.export_asset(asset.instance_collection)
+                    else:
+                        __logger__.error(f'error export_selected_objects: {asset.type}')
+                finally:
+                    asset.location = prev_location
+        finally:
             bpy.ops.object.select_all(action='DESELECT')
-            asset.select_set(True)
-            asset.location = [0, 0, 0]
-            if 'EMPTY' == asset.type and 'COLLECTION' == asset.instance_type:
-                self.export_asset(asset.instance_collection)
-            else:
-                __logger__.error(f'error export_selected_objects: {asset.type}')
+            for obj in selected_objects:
+                if obj and obj.name in bpy.context.view_layer.objects:
+                    obj.select_set(True)
+            if prev_active and prev_active.name in bpy.context.view_layer.objects:
+                bpy.context.view_layer.objects.active = prev_active
         __logger__.info(f'>>> End: export_assets')
 
     def load_blend_file(self, blend_file):
@@ -834,7 +873,10 @@ class AssetExportManager:
                     empty.instance_type = 'COLLECTION'
                     empty.instance_collection = collection
                     # export
-                    self.export_library_asset(empty, collection)
+                    try:
+                        self.export_library_asset(empty, collection)
+                    finally:
+                        bpy.data.objects.remove(empty, do_unlink=True)
 
     def export_resources(self):
         __logger__.info(f'>>> export_resource: {self.asset_library.path}')
@@ -874,12 +916,15 @@ class AssetExportManager:
                     asset_metadata_in_files[filepath] = []
                 asset_metadata_in_files[filepath].append(asset_metadata)
 
-        # export assets
+        # export assets (skip source-only template/material/texture types that have no standalone export output)
+        non_exported_types = {AssetTypes.MATERIAL, AssetTypes.TEXTURE, AssetTypes.GAME_DATA}
         export_filepaths = []
         for filepath, asset_metadata_list in asset_metadata_in_files.items():
             source_file_mtime = utilities.get_mtime(filepath)
             for source_asset_metadata in asset_metadata_list:
                 asset_type = source_asset_metadata.get_asset_type()
+                if asset_type in non_exported_types:
+                    continue
                 asset_path = source_asset_metadata.get_asset_path()
                 export_assets = True
                 if asset_type in exporter_asset_metadata and asset_path in exporter_asset_metadata[asset_type]:
