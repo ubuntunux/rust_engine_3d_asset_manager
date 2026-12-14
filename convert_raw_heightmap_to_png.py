@@ -2,7 +2,7 @@ from PIL import Image
 import numpy as np
 
 def convert_raw_heightmap_to_png(raw_file_path, output_png_path, width, height, bit_depth=16, byte_order='little'):
-    print(f"\nConverting '{raw_file_path}' to '{output_png_file}'...")
+    print(f"\nConverting '{raw_file_path}' to '{output_png_path}'...")
     if bit_depth == 8:
         dtype = np.uint8
         pil_mode = 'L'

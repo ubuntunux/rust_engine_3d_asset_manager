@@ -27,6 +27,10 @@ def create_logger(logger_name, log_dirname, level='INFO'):
     logger.setLevel(level=log_level)
     logger._filepath = log_filename
 
+    # avoid duplicating handlers on addon reload
+    if logger.handlers:
+        return logger
+
     # add handler
     stream_handler = logging.StreamHandler()
     file_max_byte = 1024 * 1024 * 100 #100MB

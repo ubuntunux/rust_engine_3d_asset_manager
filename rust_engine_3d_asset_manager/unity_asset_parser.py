@@ -38,7 +38,7 @@ class UnityAssetParser(AssetParser):
 
     @staticmethod
     def extract_float_array(value):
-        return [eval(value) for key, value in value.items()]
+        return [float(v) for _, v in value.items()]
 
     def process_asset_data(self, asset_descriptor_data, asset_metadata):
         __logger__.debug(f'>>> process_asset_data: {asset_metadata.get_asset_path()}')
@@ -129,7 +129,7 @@ class UnityAssetParser(AssetParser):
                     if modification_group.find_node('propertyPath').get_value().startswith('m_Materials'):
                         guid = modification_group.find_node('objectReference').get('guid')
                         if guid is None:
-                            __logger__.error(f'process_material_instances - PrefabInstance.m_Modification.m_Modifications.objectReference.guid: {guid}, value: {modification.get_child("objectReference")}')
+                            __logger__.error(f'process_material_instances - PrefabInstance.m_Modification.m_Modifications.objectReference.guid: {guid}, value: {modification_group.find_node("objectReference")}')
                         material_guid_groups.append([])
                         material_guids = material_guid_groups[-1]
                         material_guids.append(guid)

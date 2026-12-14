@@ -16,8 +16,8 @@ def delete_mesh(collection, name):
         bpy.ops.object.delete()    
     
 def create_collision(collection):
-    delete_mesh(collection, 'COLLISION')    
-    m = sys.float_info.min
+    delete_mesh(collection, 'COLLISION')
+    m = -sys.float_info.max
     M = sys.float_info.max
     pos_min = Vector((M,M,M))
     pos_max = Vector((m,m,m))
@@ -32,5 +32,5 @@ def create_collision(collection):
     dimensions = pos_max - pos_min
     create_mesh('COLLISION', location, dimensions)
         
-if bpy.context.collection:
+if __name__ == "__main__" and bpy.context.collection:
     create_collision(bpy.context.collection)

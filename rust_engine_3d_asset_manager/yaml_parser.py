@@ -5,7 +5,7 @@ import traceback
 re_ignore = re.compile(r"(%YAML|%TAG|---).+")
 re_depth = re.compile(r"([\s-]*)?.+")
 re_dict = re.compile(r"{(.+?)}")
-re_list = re.compile(r"[(.+?)]")
+re_list = re.compile(r"\[(.+?)\]")
 
 __logger__ = None
 
