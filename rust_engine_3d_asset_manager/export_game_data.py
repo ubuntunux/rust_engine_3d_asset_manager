@@ -492,6 +492,7 @@ class AssetExportManager:
                 "_is_render_camera": is_render_camera,
                 "_is_render_shadow": is_render_shadow,
                 "_material_instances": material_instances,
+                "_bounding_box": bounding_box,
                 "_collision": collision,
                 "_sockets": sockets
             })
