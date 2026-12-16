@@ -12,7 +12,7 @@ from enum import Enum
 from pathlib import Path
 from mathutils import Vector
 from .asset_descriptor import AssetTypeCatalogNames, AssetExts, AssetMetadata, AssetExportPriority, AssetTypes
-from . import utilities
+from . import scenario_export, utilities
 
 __logger__ = None
 
@@ -710,10 +710,14 @@ class AssetExportManager:
         __logger__.error(f'error export_game_data: {asset_info.asset_fullpath}')
 
     # export game asset
-    def get_game_asset_data(self, asset_container, child_asset, asset_data_name, scene_object_type = None):
+    def get_game_asset_data(self, asset_container, child_asset, asset_data_name, scene_object_type = None, skip_by_event = False):
         object_list = []
         collect_object(child_asset, object_list)
         for child_object in object_list:
+            if skip_by_event:
+                so = getattr(child_object, 'scenario_object', None)
+                if so is not None and so.spawn_mode == 'BY_EVENT':
+                    continue
             if child_object.instance_collection is None or child_object.instance_collection.asset_data is None:
                 __logger__.warning(f'skipping invalid child_object: {child_object.name, child_object.instance_collection}')
                 continue
@@ -780,19 +784,26 @@ class AssetExportManager:
 
         for child_asset in asset.children:
             if '_characters' == child_asset.name:
-                self.get_game_asset_data(characters, child_asset, "_character_data_name")
+                self.get_game_asset_data(characters, child_asset, "_character_data_name", skip_by_event=True)
             elif '_items' == child_asset.name:
-                self.get_game_asset_data(items, child_asset, "_item_data_name")
+                self.get_game_asset_data(items, child_asset, "_item_data_name", skip_by_event=True)
             elif '_props' == child_asset.name:
-                self.get_game_asset_data(props, child_asset, "_prop_data_name")
+                self.get_game_asset_data(props, child_asset, "_prop_data_name", skip_by_event=True)
             elif '_player' == child_asset.name:
                 self.get_game_asset_data(player, child_asset, "_character_data_name")
             elif '_game_scenes' == child_asset.name:
                 self.get_game_asset_data(game_scenes, child_asset, "_game_scene_data_name")
             elif '_scene' == child_asset.name:
                 game_data['_scene'] = self.get_scene_data(child_asset)
+            elif child_asset.name in ('_markers', '_paths', '_cameras', '_fx', '_audio'):
+                # Handled by scenario_export.build_scenario_director_dict
+                pass
             else:
                 __logger__.error(f'not implemented object type {child_asset.name}')
+
+        director_data = scenario_export.build_scenario_director_dict(asset, AssetInfo)
+        if director_data is not None:
+            game_data['_director'] = director_data
         return game_data
 
     # export asset

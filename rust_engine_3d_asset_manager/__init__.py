@@ -7,7 +7,7 @@ import bpy
 from bpy.props import StringProperty
 from bpy.types import AddonPreferences, Panel, Operator
 
-from . import asset_descriptor, export_game_data, import_game_data, utilities
+from . import asset_descriptor, export_game_data, import_game_data, scenario_editor, scenario_export, scenario_properties, utilities
 
 bl_info = {
     "name": "RustEngine3D Asset Manager",
@@ -169,8 +169,12 @@ def register():
     bpy.utils.register_class(AssetExportPanel)
     bpy.utils.register_class(AssetManagerPanel)
     initialize()
+    scenario_properties.register_properties()
+    scenario_editor.register_editor()
 
 def unregister():
+    scenario_editor.unregister_editor()
+    scenario_properties.unregister_properties()
     close()
     bpy.utils.unregister_class(AssetManagerPanel)
     bpy.utils.unregister_class(AssetExportPanel)
