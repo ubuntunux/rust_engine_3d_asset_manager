@@ -297,6 +297,73 @@ def build_particle_material_nodes(
         nt.links.new(norm_map.outputs["Normal"], bsdf.inputs["Normal"])
 
 
+def build_stylized_fx_material_nodes(
+    mat,
+    color_primary=(1.0, 0.86, 0.24, 4.6),
+    color_secondary=(1.0, 0.26, 0.03, 1.6),
+    fx_params=(0.0, 5.4, 0.14, 2.4),
+):
+    """Builds a Principled BSDF preview shader for `render_stylized_fx` with labeled RGB vec4 parameter nodes."""
+    mat.use_nodes = True
+    if hasattr(mat, "surface_render_method"):
+        mat.surface_render_method = "BLENDED"
+    if hasattr(mat, "use_transparency_overlap"):
+        mat.use_transparency_overlap = False
+    if hasattr(mat, "use_backface_culling"):
+        mat.use_backface_culling = False
+
+    nt = mat.node_tree
+    nt.nodes.clear()
+
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    out.location = (760, 0)
+
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.location = (440, 0)
+    bsdf.inputs["Roughness"].default_value = 0.25
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+
+    # Labeled RGB nodes (4-float vec4 exported by export_game_data & effect_export)
+    n_pri = nt.nodes.new("ShaderNodeRGB")
+    n_pri.name = "_fx_color_primary"
+    n_pri.label = "_fx_color_primary"
+    n_pri.location = (-520, 260)
+    n_pri.outputs[0].default_value = tuple(float(x) for x in color_primary)
+
+    n_sec = nt.nodes.new("ShaderNodeRGB")
+    n_sec.name = "_fx_color_secondary"
+    n_sec.label = "_fx_color_secondary"
+    n_sec.location = (-520, 20)
+    n_sec.outputs[0].default_value = tuple(float(x) for x in color_secondary)
+
+    n_par = nt.nodes.new("ShaderNodeRGB")
+    n_par.name = "_fx_params"
+    n_par.label = "_fx_params"
+    n_par.location = (-520, -220)
+    n_par.outputs[0].default_value = tuple(float(x) for x in fx_params)
+
+    # Fresnel + UV.y stylized gradient preview
+    lw = nt.nodes.new("ShaderNodeLayerWeight")
+    lw.inputs["Blend"].default_value = 0.45
+    lw.location = (-260, 320)
+
+    mix_col = nt.nodes.new("ShaderNodeMix")
+    mix_col.data_type = "RGBA"
+    mix_col.location = (40, 180)
+    nt.links.new(lw.outputs["Fresnel"], mix_col.inputs["Factor"])
+    nt.links.new(n_pri.outputs["Color"], mix_col.inputs["A"])
+    nt.links.new(n_sec.outputs["Color"], mix_col.inputs["B"])
+
+    nt.links.new(mix_col.outputs["Result"], bsdf.inputs["Base Color"])
+    if "Emission Color" in bsdf.inputs:
+        nt.links.new(mix_col.outputs["Result"], bsdf.inputs["Emission Color"])
+    if "Emission Strength" in bsdf.inputs:
+        em_strength = max(0.35, min(6.0, float(color_primary[3]) if len(color_primary) > 3 else 2.0))
+        bsdf.inputs["Emission Strength"].default_value = em_strength
+    if "Alpha" in bsdf.inputs:
+        bsdf.inputs["Alpha"].default_value = 0.85
+
+
 def _add_interface_socket(nt, name, socket_type, in_out="INPUT", default=None, min_val=None, max_val=None):
     sock = nt.interface.new_socket(name=name, in_out=in_out, socket_type=socket_type)
     if default is not None and hasattr(sock, "default_value"):
