@@ -90,6 +90,7 @@ class AssetTypes:
     ANIMATION_LAYER = 'ANIMATION_LAYER'
     COLOR = 'COLOR'
     VALUE = 'VALUE'
+    EFFECT = 'EFFECT'
     GAME_CHARACTER = 'GAME_CHARACTER'
     GAME_DATA = 'GAME_DATA'
     GAME_SCENE = 'GAME_SCENE'
@@ -111,6 +112,7 @@ class AssetTypes:
 class AssetExportPriority:
     asset_type_export_priority = {
         AssetTypes.ANIMATION_LAYER: 3,
+        AssetTypes.EFFECT: 3,
         AssetTypes.GAME_CHARACTER: 5,
         AssetTypes.GAME_DATA: 5,
         AssetTypes.GAME_SCENE: 6,
@@ -134,6 +136,7 @@ class AssetExportPriority:
 class AssetTypeCatalogNames:
     asset_type_catalog_names = {
         AssetTypes.ANIMATION_LAYER: 'animation_layers',
+        AssetTypes.EFFECT: 'effects',
         AssetTypes.GAME_CHARACTER: 'game_data/characters',
         AssetTypes.GAME_DATA: 'game_data/data',
         AssetTypes.GAME_SCENE: 'game_data/game_scenes',
@@ -165,6 +168,7 @@ class AssetTypeCatalogNames:
 class AssetExts:
     asset_type_exts = {
         AssetTypes.ANIMATION_LAYER: ['.layer'],
+        AssetTypes.EFFECT: ['.effect'],
         AssetTypes.GAME_CHARACTER: ['.data'],
         AssetTypes.GAME_DATA: ['.data'],
         AssetTypes.GAME_SCENE: ['.data'],

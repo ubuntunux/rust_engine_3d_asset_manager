@@ -12,7 +12,7 @@ from enum import Enum
 from pathlib import Path
 from mathutils import Vector
 from .asset_descriptor import AssetTypeCatalogNames, AssetExts, AssetMetadata, AssetExportPriority, AssetTypes
-from . import scenario_export, utilities
+from . import effect_export, scenario_export, utilities
 
 __logger__ = None
 
@@ -806,6 +806,10 @@ class AssetExportManager:
             game_data['_director'] = director_data
         return game_data
 
+    def export_effects(self, asset, asset_info):
+        __logger__.info(f'export_effects: {asset_info.asset_namepath}')
+        effect_export.export_effect_collection(self, asset, asset_info, AssetInfo, export_materials=True)
+
     # export asset
     def export_asset(self, asset):
         asset_info = AssetInfo(asset)
@@ -813,6 +817,8 @@ class AssetExportManager:
 
         if 'animation_layers' == asset_info.asset_type_name:
             self.export_animation_layers(asset, asset_info)
+        elif 'effects' == asset_info.asset_type_name:
+            self.export_effects(asset, asset_info)
         elif 'meshes' == asset_info.asset_type_name:
             self.export_selected_meshes(asset, asset_info)
         elif 'models' == asset_info.asset_type_name:
@@ -889,6 +895,15 @@ class AssetExportManager:
                         self.export_library_asset(empty, collection)
                     finally:
                         bpy.data.objects.remove(empty, do_unlink=True)
+                if data.materials:
+                    abs_blend = os.path.abspath(blend_file)
+                    for mat in data.materials:
+                        if mat is None or mat.asset_data is None:
+                            continue
+                        if mat.library is not None and os.path.abspath(bpy.path.abspath(mat.library.filepath)) != abs_blend:
+                            continue
+                        if getattr(mat, 'engine_base_material', None) is not None:
+                            effect_export.export_standalone_material_instance(self, mat, AssetInfo)
 
     def export_resources(self):
         __logger__.info(f'>>> export_resource: {self.asset_library.path}')
