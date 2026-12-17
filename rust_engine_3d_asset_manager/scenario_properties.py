@@ -46,11 +46,29 @@ ACTION_ANIMATION_ITEMS = [
     ("Threat", "Threat", "Threat"),
 ]
 
+ACTION_OPT_ITEMS = [("", "(No Change)", "Do not trigger an action animation")] + ACTION_ANIMATION_ITEMS
+
 FACE_EXPRESSION_ITEMS = [
     ("Normal", "Normal", "Normal face expression"),
     ("Blink", "Blink", "Blink"),
     ("Angry", "Angry", "Angry"),
     ("Pain", "Pain", "Pain"),
+]
+
+FACE_OPT_ITEMS = [("", "(No Change)", "Do not override face expression")] + FACE_EXPRESSION_ITEMS
+
+ACTION_ALIGN_ITEMS = [
+    ("None", "None", "Keep current facing direction"),
+    ("PropSleepDirection", "Prop Sleep Direction", "Align to bed/prop local -Z sleep axis"),
+    ("PropForward", "Prop Forward", "Align to prop local +Z forward axis"),
+    ("MarkerRotation", "Marker Rotation", "Align to destination marker yaw"),
+]
+
+BEAT_LOOK_MODE_ITEMS = [
+    ("None", "None", "No look-at change"),
+    ("Actor", "Actor", "Look at another actor"),
+    ("Marker", "Marker", "Look at a marker Empty"),
+    ("Prop", "Prop", "Look at a prop by name"),
 ]
 
 EMOJI_MATERIAL_ITEMS = [
@@ -76,6 +94,38 @@ EMOJI_MATERIAL_ITEMS = [
     ("ui/emoji/dance", "Dance", "Dance emoji"),
     ("ui/emoji/shooting_star", "Shooting Star", "Shooting star emoji"),
     ("ui/emoji/sick_fever", "Sick Fever", "Sick fever emoji"),
+    ("text:?", "Text '?'", "Styled '?' text"),
+]
+
+HOOK_ITEMS = [
+    ("rev_init_beds", "Rev: Init Beds", "Place sleeping family on beds and isolate aliens"),
+    ("rev_spawn_beams", "Rev: Spawn Beams", "Spawn evolution beams on family beds"),
+    ("rev_clear_beams", "Rev: Clear Beams", "Clear evolution beams"),
+    ("rev_settle_on_beds", "Rev: Settle On Beds", "Settle evolved family on beds"),
+    ("rev_finish_evolution_and_restore", "Rev: Finish & Restore", "Swap player to human Aru and clean up transient actors"),
+    ("day1_prepare_forest", "Day1: Prepare Forest", "Prepare forest ore veins, alien start, and hidden monolith/items"),
+    ("day1_spawn_abduct_beams", "Day1: Spawn Abduct Beams", "Position UFO above aliens and spawn abduction beams"),
+    ("day1_clear_teleport_beams", "Day1: Clear Teleport Beams", "Clear active teleport beams"),
+    ("day1_spawn_berserk_raptor", "Day1: Spawn Berserk Raptor", "Spawn velociraptor and red power surge FX near stone vein"),
+    ("day1_clear_berserk_and_meteors", "Day1: Clear Berserk & Meteors", "Ensure forest veins exist and clean up berserk raptor/lights"),
+    ("day1_setup_home_wakeup", "Day1: Setup Home WakeUp", "Place human family on cave beds and trigger WakeUp"),
+    ("day1_look_family_at_each_other", "Day1: Look At Each Other", "Face Aru, Ewa, and Koa toward each other"),
+    ("day1_restore_family_and_next_scenario", "Day1: Restore Family", "Stop dance audio and release Ewa/Koa AI control"),
+    ("intro_init_morning", "Intro: Init Morning", "Isolate family on beds in Sleep animation"),
+    ("intro_finish_opening", "Intro: Finish Opening", "Face family together and trigger Hungry state"),
+]
+
+CUSTOM_TRACK_ITEMS = [
+    ("rev_lift_off", "Rev: Lift Off", "Smoothly rotate and float family upward from beds"),
+    ("rev_hover", "Rev: Hover & Evolution UI", "Hover family with bob/sway and drive evolution progress UI"),
+    ("rev_return_to_bed", "Rev: Return To Bed", "Float family back down onto beds"),
+    ("day1_abduct_aliens", "Day1: Abduct Aliens", "Raise aliens into UFO inside sustain teleport beams"),
+    ("day1_drop_monolith", "Day1: Drop Monolith & Items", "Move UFO over drop site and lower monolith + stones + wood"),
+    ("day1_ufo_ascent_fx", "Day1: UFO Ascent Light FX", "Pulse skyward ascent light tracking UFO"),
+    ("day1_berserk_fx", "Day1: Berserk Surge Light FX", "Pulse crimson light between power stone and raptor"),
+    ("day1_gather_around", "Day1: Gather Around", "Walk family toward shared center within 1.0m stop distance"),
+    ("intro_tod_ramp", "Intro: WakeUp TOD Ramp", "Smoothly advance dawn toward early morning"),
+    ("intro_gather_hunger", "Intro: Gather & Hunger Bubble", "Assemble monkey family and show hungry bubbles on arrival"),
 ]
 
 EASE_ITEMS = [
@@ -357,6 +407,8 @@ class ScenarioTrackItemProps(PropertyGroup):
             ("TimeOfDay", "Time Of Day", "Interpolate time of day across phase"),
             ("BeamEnvelope", "Beam Envelope", "Update active teleport/evolution beam envelope"),
             ("ActorBlinkSwap", "Actor Blink Swap", "Rapid visibility swap between two actors"),
+            ("CustomTrack", "Custom Track", "Delegate continuous logic to a registered Rust handler"),
+            ("ActorAction", "Actor Action", "Unified move + animation + 3D audio + face/bubble clip"),
         ],
         default="Camera",
     )
@@ -463,6 +515,53 @@ class ScenarioTrackItemProps(PropertyGroup):
     blink_end_ratio: FloatProperty(name="Blink End Ratio", default=0.9, min=0.1, max=1.0)
     blink_freq: FloatProperty(name="Blink Freq", default=100.0, min=1.0)
 
+    # CustomTrack fields
+    custom_handler: EnumProperty(name="Custom Handler", items=CUSTOM_TRACK_ITEMS)
+    custom_params_json: StringProperty(name="Params JSON", default="")
+
+    # ActorAction unified clip fields
+    clip_id: StringProperty(name="Clip ID", default="")
+    after_clip_id: StringProperty(name="After Clip ID", default="")
+    after_delay: FloatProperty(name="After Delay (s)", default=0.0, min=0.0)
+    use_duration_sec: BoolProperty(name="Use Clip Duration", default=False)
+    duration_sec: FloatProperty(name="Clip Duration (s)", default=1.0, min=0.0)
+    action_has_move: BoolProperty(name="Include Movement", default=True)
+    snap_on_arrive: BoolProperty(name="Snap Pos On Arrive", default=False)
+    align_on_arrive: EnumProperty(name="Align On Arrive", items=ACTION_ALIGN_ITEMS, default="None")
+    wait_action_done: BoolProperty(name="Wait Action Done", default=False)
+
+    # ActorAction On-Start Beat
+    start_action: EnumProperty(name="Start Action", items=ACTION_OPT_ITEMS, default="")
+    start_action_speed: FloatProperty(name="Start Anim Speed", default=1.0, min=0.1)
+    start_jump: BoolProperty(name="Start Jump", default=False)
+    start_audio_bank: EnumProperty(name="Start 3D Audio", items=_enum_sound_banks)
+    start_audio_custom: StringProperty(name="Start Custom Audio", default="")
+    start_audio_volume: FloatProperty(name="Start Audio Vol", default=1.0, min=0.0, max=2.0)
+    start_look_mode: EnumProperty(name="Start LookAt", items=BEAT_LOOK_MODE_ITEMS, default="None")
+    start_look_actor: StringProperty(name="Start Look Actor/Prop", default="")
+    start_look_marker: PointerProperty(name="Start Look Marker", type=bpy.types.Object)
+    start_face: EnumProperty(name="Start Face", items=FACE_OPT_ITEMS, default="")
+    start_face_duration: FloatProperty(name="Start Face Dur", default=1.8, min=0.1)
+    start_emoji_1: EnumProperty(name="Start Emoji 1", items=EMOJI_MATERIAL_ITEMS, default="")
+    start_emoji_2: EnumProperty(name="Start Emoji 2", items=EMOJI_MATERIAL_ITEMS, default="")
+    start_bubble_duration: FloatProperty(name="Start Bubble Dur", default=2.0, min=0.1)
+
+    # ActorAction On-Arrive Beat
+    arrive_action: EnumProperty(name="Arrive Action", items=ACTION_OPT_ITEMS, default="")
+    arrive_action_speed: FloatProperty(name="Arrive Anim Speed", default=1.0, min=0.1)
+    arrive_jump: BoolProperty(name="Arrive Jump", default=False)
+    arrive_audio_bank: EnumProperty(name="Arrive 3D Audio", items=_enum_sound_banks)
+    arrive_audio_custom: StringProperty(name="Arrive Custom Audio", default="")
+    arrive_audio_volume: FloatProperty(name="Arrive Audio Vol", default=1.0, min=0.0, max=2.0)
+    arrive_look_mode: EnumProperty(name="Arrive LookAt", items=BEAT_LOOK_MODE_ITEMS, default="None")
+    arrive_look_actor: StringProperty(name="Arrive Look Actor/Prop", default="")
+    arrive_look_marker: PointerProperty(name="Arrive Look Marker", type=bpy.types.Object)
+    arrive_face: EnumProperty(name="Arrive Face", items=FACE_OPT_ITEMS, default="")
+    arrive_face_duration: FloatProperty(name="Arrive Face Dur", default=1.8, min=0.1)
+    arrive_emoji_1: EnumProperty(name="Arrive Emoji 1", items=EMOJI_MATERIAL_ITEMS, default="")
+    arrive_emoji_2: EnumProperty(name="Arrive Emoji 2", items=EMOJI_MATERIAL_ITEMS, default="")
+    arrive_bubble_duration: FloatProperty(name="Arrive Bubble Dur", default=2.0, min=0.1)
+
 
 class ScenarioEventItemProps(PropertyGroup):
     at_sec: FloatProperty(name="Time (s)", default=0.0, min=0.0)
@@ -495,6 +594,8 @@ class ScenarioEventItemProps(PropertyGroup):
             ("FadeInAuto", "Fade In (Auto)", "Trigger automatic screen fade-in"),
             ("FadeOutManual", "Fade Out (Manual)", "Trigger manual black fade-out"),
             ("RequestStage", "Request Stage", "Transition to another game scene"),
+            ("CallHook", "Call Hook", "Execute a registered Rust scenario hook"),
+            ("CameraShake", "Camera Shake", "Trigger procedural camera shake"),
         ],
         default="PlayAudio",
     )
@@ -549,6 +650,11 @@ class ScenarioEventItemProps(PropertyGroup):
     hour: FloatProperty(name="Hour", default=12.0, min=0.0, max=24.0)
     stage_name: EnumProperty(name="Stage", items=_enum_stages)
 
+    # Hook / CameraShake fields
+    hook_name: EnumProperty(name="Hook", items=HOOK_ITEMS)
+    hook_params_json: StringProperty(name="Hook Params JSON", default="")
+    shake_duration: FloatProperty(name="Shake Duration (s)", default=0.25, min=0.0)
+
 
 class ScenarioPhaseItem(PropertyGroup):
     phase_id: StringProperty(name="Phase ID", default="Phase_01")
@@ -568,6 +674,9 @@ class ScenarioPhaseItem(PropertyGroup):
             ("AllMovesArrived", "All Moves Arrived", "Advance when all ActorMove tracks arrive"),
             ("AllMovesThenFadeOut", "Moves Then FadeOut", "Wait moves, then manual fade-out"),
             ("FadeOutDone", "FadeOut Done", "Trigger fade-out and advance when done"),
+            ("AllActionsDone", "All Actions Done", "Wait duration + all SetAction animations completed"),
+            ("AllActorsLanded", "All Actors Landed", "Wait Jump targets to land back on ground"),
+            ("CustomTracksDone", "Custom Tracks Done", "Wait CustomTrack handlers to report completion"),
         ],
         default="Duration",
     )
@@ -604,6 +713,11 @@ class ScenarioDirectorProperties(PropertyGroup):
         default="",
     )
     restore_player_on_end: BoolProperty(name="Restore Player On End", default=True)
+    keep_fade_out_on_end: BoolProperty(
+        name="Keep Fade-Out On End",
+        description="Keep black screen across scenario handover instead of auto fading back in on End",
+        default=False,
+    )
     phases: CollectionProperty(type=ScenarioPhaseItem)
     active_phase_index: IntProperty(default=0)
 

@@ -1,3 +1,4 @@
+import json
 import math
 from pathlib import Path
 
@@ -5,16 +6,274 @@ import bpy
 import blf
 from bpy.props import StringProperty
 from bpy.types import Operator, Panel, UIList
-from mathutils import Vector
+from mathutils import Euler, Vector
 
 from . import scenario_export, scenario_properties
 
 PREVIEW_COLLECTION_NAME = "_scenario_preview_runtime"
+ENGINE_VERTICAL_FOV_DEG = 60.0
 HUD_DRAW_HANDLER = None
 
 
 def _engine_to_blender_pos(v):
     return Vector((float(v[0]), float(v[2]), float(v[1])))
+
+
+def _obj_world_pos(obj):
+    loc = obj.matrix_world.to_translation()
+    if obj.parent is None and loc.length < 1e-6 < obj.location.length:
+        return obj.location.copy()
+    return loc.copy()
+
+
+def _configure_preview_camera(cam_data):
+    cam_data.sensor_fit = "VERTICAL"
+    cam_data.lens_unit = "FOV"
+    cam_data.angle = math.radians(ENGINE_VERTICAL_FOV_DEG)
+    cam_data.clip_start = 0.1
+    cam_data.clip_end = 1000.0
+
+
+def _iter_action_fcurves(action):
+    if action is None:
+        return
+    fcurves = getattr(action, "fcurves", None)
+    if fcurves is not None:
+        for fc in fcurves:
+            yield fc
+        return
+    for layer in getattr(action, "layers", []):
+        for strip in getattr(layer, "strips", []):
+            for bag in getattr(strip, "channelbags", []):
+                for fc in getattr(bag, "fcurves", []):
+                    yield fc
+
+
+def _set_keyframe_interpolation(obj, data_path, frame, interp="LINEAR"):
+    anim = getattr(obj, "animation_data", None)
+    action = anim.action if anim else None
+    if action is None:
+        return
+    for fc in _iter_action_fcurves(action):
+        if fc.data_path == data_path:
+            for kp in fc.keyframe_points:
+                if abs(kp.co[0] - frame) < 0.01:
+                    kp.interpolation = interp
+
+
+def _keyframe_location(obj, frame, pos, interp="LINEAR"):
+    obj.location = pos
+    obj.keyframe_insert(data_path="location", frame=frame)
+    _set_keyframe_interpolation(obj, "location", frame, interp)
+
+
+def _keyframe_rotation(obj, frame, rot_euler, interp="LINEAR"):
+    obj.rotation_euler = rot_euler
+    obj.keyframe_insert(data_path="rotation_euler", frame=frame)
+    _set_keyframe_interpolation(obj, "rotation_euler", frame, interp)
+
+
+def _eval_ease(ease_name, t):
+    u = max(0.0, min(1.0, float(t)))
+    if ease_name == "Linear":
+        return u
+    if ease_name == "Smoothstep":
+        return u * u * (3.0 - 2.0 * u)
+    return u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+
+
+def _eval_curve_world_point(curve_obj, u):
+    if curve_obj is None or curve_obj.type != "CURVE" or not curve_obj.data.splines:
+        return None
+    spline = curve_obj.data.splines[0]
+    mat = curve_obj.matrix_world
+    t = max(0.0, min(1.0, float(u)))
+    if spline.type == "BEZIER" and len(spline.bezier_points) >= 2:
+        pts = spline.bezier_points
+        seg_count = len(pts) - 1
+        scaled = t * seg_count
+        seg_idx = min(seg_count - 1, int(math.floor(scaled)))
+        local_t = max(0.0, min(1.0, scaled - seg_idx))
+        p0 = mat @ pts[seg_idx].co
+        p1 = mat @ pts[seg_idx].handle_right
+        p2 = mat @ pts[seg_idx + 1].handle_left
+        p3 = mat @ pts[seg_idx + 1].co
+        inv = 1.0 - local_t
+        return (
+            p0 * (inv * inv * inv)
+            + p1 * (3.0 * inv * inv * local_t)
+            + p2 * (3.0 * inv * local_t * local_t)
+            + p3 * (local_t * local_t * local_t)
+        )
+    if len(spline.points) >= 1:
+        pts = [mat @ Vector(p.co[:3]) for p in spline.points]
+        if len(pts) == 1:
+            return pts[0]
+        seg_count = len(pts) - 1
+        scaled = t * seg_count
+        seg_idx = min(seg_count - 1, int(math.floor(scaled)))
+        local_t = max(0.0, min(1.0, scaled - seg_idx))
+        return pts[seg_idx].lerp(pts[seg_idx + 1], local_t)
+    return None
+
+
+def _yaw_toward_blender_delta(dx, dy):
+    return math.atan2(dx, -dy)
+
+
+def _split_csv(val):
+    return [tok.strip() for tok in (val or "").split(",") if tok.strip()]
+
+
+def _load_stage_props(stage_name, resource_root, cache):
+    if not stage_name or resource_root is None:
+        return {}
+    if stage_name in cache:
+        return cache[stage_name]
+    props_map = {}
+    stage_path = Path(resource_root) / "game_data" / f"{stage_name}.data"
+    if stage_path.is_file():
+        try:
+            data = json.loads(stage_path.read_text(encoding="utf-8"))
+            for pname, pinfo in data.get("_props", {}).items():
+                pos = pinfo.get("_position")
+                if pos and len(pos) >= 3:
+                    props_map[pname] = _engine_to_blender_pos(pos)
+        except Exception:
+            pass
+    cache[stage_name] = props_map
+    return props_map
+
+
+def _load_character_info(char_data_name, resource_root):
+    info = {"walk_speed": 4.0, "run_speed": 6.0, "is_flying": False}
+    if not char_data_name or resource_root is None:
+        return info
+    char_path = Path(resource_root) / "game_data" / f"{char_data_name}.data"
+    if char_path.is_file():
+        try:
+            data = json.loads(char_path.read_text(encoding="utf-8"))
+            stats = data.get("_character_stat_data", {})
+            if "_walk_speed" in stats:
+                info["walk_speed"] = max(0.1, float(stats["_walk_speed"]))
+            if "_run_speed" in stats:
+                info["run_speed"] = max(0.1, float(stats["_run_speed"]))
+            info["is_flying"] = data.get("_character_type") == "Ufo"
+        except Exception:
+            pass
+    return info
+
+
+def _resolve_char_data_name(obj, resource_root):
+    ic = getattr(obj, "instance_collection", None)
+    if ic is None or ic.library is None or resource_root is None:
+        return None
+    try:
+        lib_path = Path(bpy.path.abspath(ic.library.filepath)).resolve()
+        chars_root = (Path(resource_root) / "externals" / "game_data" / "characters").resolve()
+        rel = lib_path.relative_to(chars_root).with_suffix("").as_posix()
+        return f"characters/{rel}"
+    except Exception:
+        return None
+
+
+def _link_external_asset_collection(blend_path, expected_name=None):
+    target_path = Path(blend_path).resolve()
+    if not target_path.is_file():
+        return None
+    candidates = []
+    for col in bpy.data.collections:
+        if col.library is not None and col.asset_data is not None:
+            try:
+                lib_path = Path(bpy.path.abspath(col.library.filepath)).resolve()
+            except Exception:
+                continue
+            if lib_path == target_path:
+                candidates.append(col)
+    if candidates:
+        if expected_name:
+            for c in candidates:
+                if c.name == expected_name:
+                    return c
+        return candidates[0]
+
+    with bpy.data.libraries.load(str(target_path), link=True) as (data_from, data_to):
+        names = list(data_from.collections)
+        if expected_name and expected_name in names:
+            data_to.collections = [expected_name]
+        elif names:
+            data_to.collections = [names[0]]
+
+    fallback = None
+    for col in bpy.data.collections:
+        if col.library is not None and col.asset_data is not None:
+            try:
+                lib_path = Path(bpy.path.abspath(col.library.filepath)).resolve()
+            except Exception:
+                continue
+            if lib_path == target_path:
+                if expected_name and col.name == expected_name:
+                    return col
+                if fallback is None:
+                    fallback = col
+    return fallback
+
+
+def _resolve_prop_blender_pos(prop_name, stage_name, root_col, stage_props_cache, resource_root):
+    if not prop_name:
+        return None
+    props_col = next((c for c in root_col.children if c.name == "_props"), None)
+    if props_col:
+        pobj = props_col.objects.get(prop_name)
+        if pobj:
+            return _obj_world_pos(pobj)
+    stage_props = _load_stage_props(stage_name, resource_root, stage_props_cache)
+    if prop_name in stage_props:
+        return stage_props[prop_name].copy()
+    for st_props in stage_props_cache.values():
+        if prop_name in st_props:
+            return st_props[prop_name].copy()
+    return None
+
+
+def _resolve_target_blender_pos(
+    mode,
+    marker_obj,
+    prop_name,
+    actor_name,
+    fixed_pos,
+    stage_name,
+    actor_states,
+    root_col,
+    stage_props_cache,
+    resource_root,
+):
+    if mode == "Marker" and marker_obj is not None:
+        so = getattr(marker_obj, "scenario_object", None)
+        offset_bl = _engine_to_blender_pos(so.marker_offset) if so else Vector((0.0, 0.0, 0.0))
+        if so and so.marker_prop_ref.strip():
+            ppos = _resolve_prop_blender_pos(
+                so.marker_prop_ref.strip(), stage_name, root_col, stage_props_cache, resource_root
+            )
+            if ppos is not None:
+                return ppos + offset_bl
+            return _obj_world_pos(marker_obj)
+        return _obj_world_pos(marker_obj) + offset_bl
+    if mode == "Prop":
+        return _resolve_prop_blender_pos(prop_name, stage_name, root_col, stage_props_cache, resource_root)
+    if mode == "ActorInitialPos":
+        st = actor_states.get(actor_name)
+        if st:
+            return st["initial_pos"].copy()
+        obj = _find_actor_object(root_col, actor_name)
+        return _obj_world_pos(obj) if obj else None
+    if mode == "Actor":
+        st = actor_states.get(actor_name)
+        if st:
+            return st["pos"].copy()
+        obj = _find_actor_object(root_col, actor_name)
+        return _obj_world_pos(obj) if obj else None
+    return _engine_to_blender_pos(fixed_pos)
 
 
 def _get_or_create_subcollection(root_col, name):
@@ -51,12 +310,48 @@ def _find_actor_object(root_col, actor_name):
 
 
 def _clear_preview_artifacts(scene, root_col):
-    # Clear old preview collection (FX gizmo proxies)
+    # Clear old preview collection (actor/stage/camera/FX proxies)
     old_col = bpy.data.collections.get(PREVIEW_COLLECTION_NAME)
     if old_col:
         for obj in list(old_col.objects):
             bpy.data.objects.remove(obj, do_unlink=True)
         bpy.data.collections.remove(old_col)
+
+    # Purge orphan PRV_* datablocks so re-syncing stays clean
+    for act in list(bpy.data.actions):
+        if act.users == 0 and act.name.startswith("PRV_"):
+            bpy.data.actions.remove(act)
+    for cam in list(bpy.data.cameras):
+        if cam.users == 0 and cam.name.startswith("PRV_"):
+            bpy.data.cameras.remove(cam)
+    for msh in list(bpy.data.meshes):
+        if msh.users == 0 and msh.name.startswith("PRV_"):
+            bpy.data.meshes.remove(msh)
+
+    # Restore any source objects previously hidden or animated by preview
+    if root_col:
+        for sub_name in ("_characters", "_player", "_props", "_game_scenes", "_fx"):
+            sub_col = next((c for c in root_col.children if c.name == sub_name), None)
+            if not sub_col:
+                continue
+            for obj in sub_col.objects:
+                if "_scenario_preview_hidden" in obj:
+                    del obj["_scenario_preview_hidden"]
+                if "_scenario_preview_stage_anim" in obj:
+                    del obj["_scenario_preview_stage_anim"]
+                obj.hide_viewport = False
+                obj.hide_render = False
+                if sub_name == "_game_scenes" and obj.animation_data:
+                    act = obj.animation_data.action
+                    obj.animation_data_clear()
+                    if act and act.users == 0:
+                        bpy.data.actions.remove(act)
+                if sub_name in ("_characters", "_player") and obj.animation_data:
+                    act = obj.animation_data.action
+                    if act and act.name.startswith(f"{obj.name}Action"):
+                        obj.animation_data_clear()
+                        if act.users == 0:
+                            bpy.data.actions.remove(act)
 
     # Clear VSE strips tagged by Scenario Director
     if scene.sequence_editor:
@@ -114,9 +409,23 @@ def _keyframe_visibility(obj, frame, visible):
     obj.hide_render = not visible
     obj.keyframe_insert(data_path="hide_viewport", frame=frame)
     obj.keyframe_insert(data_path="hide_render", frame=frame)
+    _set_keyframe_interpolation(obj, "hide_viewport", frame, "CONSTANT")
+    _set_keyframe_interpolation(obj, "hide_render", frame, "CONSTANT")
 
 
-def _create_fx_preview_proxy(preview_col, name, fx_obj, start_f, end_f, fps):
+def _create_fx_preview_proxy(
+    preview_col,
+    name,
+    fx_obj,
+    start_f,
+    end_f,
+    fps,
+    actor_states=None,
+    stage_name="",
+    root_col=None,
+    stage_props_cache=None,
+    resource_root=None,
+):
     so = getattr(fx_obj, "scenario_object", None)
     if so is None:
         return
@@ -132,7 +441,7 @@ def _create_fx_preview_proxy(preview_col, name, fx_obj, start_f, end_f, fps):
         proxy = bpy.data.objects.new(f"PRV_FX_{name}", None)
         proxy.empty_display_type = "SPHERE" if meta["volume_type"] == "Sphere" else "CUBE"
         proxy.empty_display_size = float(meta["radius"])
-        proxy.location = fx_obj.matrix_world.to_translation()
+        proxy.location = _obj_world_pos(fx_obj)
         proxy.show_name = True
         preview_col.objects.link(proxy)
         life_end = end_f if meta["duration"] < 0.0 else min(end_f, start_f + max(2, int(round(meta["duration"] * fps))))
@@ -140,11 +449,31 @@ def _create_fx_preview_proxy(preview_col, name, fx_obj, start_f, end_f, fps):
         _keyframe_visibility(proxy, start_f, True)
         _keyframe_visibility(proxy, life_end, False)
     elif so.fx_kind in ("TeleportBeam", "EvolutionBeam"):
+        base_pos = _obj_world_pos(fx_obj)
+        height = float(so.beam_height)
+        if so.fx_kind == "TeleportBeam" and actor_states:
+            tgt_actor = so.beam_target_actor.strip()
+            if tgt_actor and tgt_actor in actor_states:
+                base_pos = actor_states[tgt_actor]["initial_pos"].copy()
+            top_actor = so.beam_height_to_actor.strip()
+            if top_actor and top_actor in actor_states:
+                height = max(1.0, actor_states[top_actor]["pos"].z - base_pos.z)
+        elif so.fx_kind == "EvolutionBeam" and so.beam_prop_ref.strip() and root_col is not None:
+            ppos = _resolve_prop_blender_pos(
+                so.beam_prop_ref.strip(),
+                stage_name,
+                root_col,
+                stage_props_cache or {},
+                resource_root,
+            )
+            if ppos is not None:
+                base_pos = ppos
+
         bpy.ops.mesh.primitive_cylinder_add(
             vertices=16,
             radius=float(so.beam_radius),
-            depth=float(so.beam_height),
-            location=fx_obj.matrix_world.to_translation() + Vector((0.0, 0.0, float(so.beam_height) * 0.5)),
+            depth=height,
+            location=base_pos + Vector((0.0, 0.0, height * 0.5)),
         )
         proxy = bpy.context.active_object
         proxy.name = f"PRV_BEAM_{name}"
@@ -157,8 +486,8 @@ def _create_fx_preview_proxy(preview_col, name, fx_obj, start_f, end_f, fps):
         _keyframe_visibility(proxy, start_f, True)
         _keyframe_visibility(proxy, end_f, False)
     elif so.fx_kind == "Meteor":
-        start_pos = so.meteor_start_marker.matrix_world.to_translation() if so.meteor_start_marker else fx_obj.matrix_world.to_translation()
-        impact_pos = so.meteor_impact_marker.matrix_world.to_translation() if so.meteor_impact_marker else fx_obj.matrix_world.to_translation()
+        start_pos = _obj_world_pos(so.meteor_start_marker) if so.meteor_start_marker else _obj_world_pos(fx_obj)
+        impact_pos = _obj_world_pos(so.meteor_impact_marker) if so.meteor_impact_marker else _obj_world_pos(fx_obj)
         bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=1, radius=max(0.4, float(so.meteor_payload_scale)), location=start_pos)
         proxy = bpy.context.active_object
         proxy.name = f"PRV_METEOR_{name}"
@@ -171,22 +500,27 @@ def _create_fx_preview_proxy(preview_col, name, fx_obj, start_f, end_f, fps):
         impact_f = launch_f + max(2, int(round(float(so.meteor_flight_duration) * fps)))
         _keyframe_visibility(proxy, max(1, launch_f - 1), False)
         _keyframe_visibility(proxy, launch_f, True)
-        proxy.location = start_pos
-        proxy.keyframe_insert(data_path="location", frame=launch_f)
-        proxy.location = impact_pos
-        proxy.keyframe_insert(data_path="location", frame=impact_f)
+        _keyframe_location(proxy, launch_f, start_pos, "LINEAR")
+        _keyframe_location(proxy, impact_f, impact_pos, "CONSTANT")
         _keyframe_visibility(proxy, impact_f + int(round(0.8 * fps)), False)
 
 
 def sync_timeline_preview(context, root_col):
-    """Builds live Blender Timeline preview: phase camera markers, audio VSE/speaker strips, actor/FX animation."""
+    """Builds non-destructive live Blender Timeline preview matching ScenarioDirector runtime."""
     scene = context.scene
     director = root_col.scenario_director
     if not director.enabled:
         return
 
+    if getattr(context, "view_layer", None):
+        context.view_layer.update()
+
+    resource_root = scenario_properties.resolve_resource_root(context)
     scenario_properties.refresh_resource_catalog_cache(force=False)
     _clear_preview_artifacts(scene, root_col)
+
+    if getattr(context, "view_layer", None):
+        context.view_layer.update()
 
     ranges, fps = _compute_phase_frame_ranges(director)
     scene.render.fps = int(round(fps))
@@ -202,6 +536,8 @@ def sync_timeline_preview(context, root_col):
 
     fx_col = next((c for c in root_col.children if c.name == "_fx"), None)
     audio_col = next((c for c in root_col.children if c.name == "_audio"), None)
+    game_scenes_col = next((c for c in root_col.children if c.name == "_game_scenes"), None)
+    stage_props_cache = {}
     audio_channel_cursor = 1
 
     # Sync 3D Speaker objects with actual .ogg/.wav files so Blender plays real 3D sound
@@ -216,12 +552,347 @@ def sync_timeline_preview(context, root_col):
                     except Exception:
                         pass
 
+    # Build non-destructive actor proxies inside _scenario_preview_runtime
+    actor_states = {}
+    for sub_name in ("_characters", "_player"):
+        sub_col = next((c for c in root_col.children if c.name == sub_name), None)
+        if not sub_col:
+            continue
+        for src_obj in sub_col.objects:
+            init_pos = _obj_world_pos(src_obj)
+            init_rot = src_obj.rotation_euler.copy()
+            init_scale = src_obj.scale.copy()
+            so = getattr(src_obj, "scenario_object", None)
+            char_data_name = _resolve_char_data_name(src_obj, resource_root)
+            char_info = _load_character_info(char_data_name, resource_root)
+            is_flying = bool(char_info["is_flying"] or (so and so.flying))
+            is_by_event = bool(so and so.spawn_mode == "BY_EVENT")
+            desired_visible = bool(so.initial_visible) if is_by_event else True
+            init_visible = False if is_by_event else True
+            cleanup_policy = so.cleanup_policy if so else "OnScenarioEnd"
+
+            proxy = bpy.data.objects.new(f"PRV_ACTOR_{src_obj.name}", None)
+            if src_obj.instance_collection is not None:
+                proxy.instance_type = "COLLECTION"
+                proxy.instance_collection = src_obj.instance_collection
+            else:
+                proxy.empty_display_type = "ARROWS"
+            proxy.location = init_pos
+            proxy.rotation_euler = init_rot
+            proxy.scale = init_scale
+            proxy.show_name = True
+            preview_col.objects.link(proxy)
+
+            src_obj.hide_viewport = True
+            src_obj.hide_render = True
+
+            actor_states[src_obj.name] = {
+                "initial_pos": init_pos.copy(),
+                "pos": init_pos.copy(),
+                "rot": init_rot.copy(),
+                "visible": init_visible,
+                "initial_visible": desired_visible,
+                "spawned": not is_by_event,
+                "cleanup": cleanup_policy,
+                "flying": is_flying,
+                "walk_speed": char_info["walk_speed"],
+                "run_speed": char_info["run_speed"],
+                "proxy": proxy,
+            }
+            _keyframe_location(proxy, 1, init_pos, "CONSTANT")
+            _keyframe_rotation(proxy, 1, init_rot, "CONSTANT")
+            _keyframe_visibility(proxy, 1, init_visible)
+            if sub_name == "_player" and len(sub_col.objects) == 1 and "player" not in actor_states:
+                actor_states["player"] = actor_states[src_obj.name]
+
+    # Create a virtual "player" proxy if phases reference "player" and no explicit _player object exists
+    player_referenced = any(
+        (tr.kind in ("ActorMove", "ActorPath") and tr.target_actor == "player")
+        or (tr.kind == "Camera" and ((tr.pos_mode == "ActorOffset" and tr.pos_actor == "player") or (tr.rot_mode == "LookAtActor" and tr.look_actor == "player")))
+        for ph in director.phases
+        for tr in ph.tracks
+    ) or any(
+        "player" in _split_csv(ev.targets_csv)
+        for ph in director.phases
+        for ev in ph.events
+    )
+    if player_referenced and "player" not in actor_states:
+        player_init_pos = Vector((0.0, 0.0, 0.0))
+        first_stage = next((ph.stage for ph in director.phases if ph.stage), "")
+        for ph in director.phases:
+            st_name = ph.stage or first_stage
+            found_tp = False
+            for ev in sorted(ph.events, key=lambda e: e.at_sec):
+                if ev.op == "TeleportActor" and "player" in _split_csv(ev.targets_csv):
+                    tp = _resolve_target_blender_pos(
+                        ev.dest_mode,
+                        ev.marker_obj,
+                        ev.dest_actor,
+                        ev.dest_actor,
+                        ev.dest_position,
+                        st_name,
+                        actor_states,
+                        root_col,
+                        stage_props_cache,
+                        resource_root,
+                    )
+                    if tp is not None:
+                        player_init_pos = tp
+                    found_tp = True
+                    break
+            if found_tp:
+                break
+
+        player_col = None
+        if resource_root is not None:
+            prefer_monkey = any("monkey" in name for name in actor_states)
+            candidates = (
+                ["characters/family/monkey_aru.blend", "characters/family/aru.blend"]
+                if prefer_monkey
+                else ["characters/family/aru.blend", "characters/family/monkey_aru.blend"]
+            )
+            for rel_blend in candidates:
+                player_col = _link_external_asset_collection(
+                    Path(resource_root) / "externals" / "game_data" / rel_blend
+                )
+                if player_col is not None:
+                    break
+
+        p_proxy = bpy.data.objects.new("PRV_ACTOR_player", None)
+        if player_col is not None:
+            p_proxy.instance_type = "COLLECTION"
+            p_proxy.instance_collection = player_col
+        else:
+            p_proxy.empty_display_type = "ARROWS"
+        p_proxy.location = player_init_pos
+        p_proxy.show_name = True
+        preview_col.objects.link(p_proxy)
+
+        p_info = _load_character_info("characters/family/aru", resource_root)
+        actor_states["player"] = {
+            "initial_pos": player_init_pos.copy(),
+            "pos": player_init_pos.copy(),
+            "rot": Euler((0.0, 0.0, 0.0), "XYZ"),
+            "visible": True,
+            "initial_visible": True,
+            "spawned": True,
+            "cleanup": "KeepInWorld",
+            "flying": False,
+            "walk_speed": p_info["walk_speed"],
+            "run_speed": p_info["run_speed"],
+            "proxy": p_proxy,
+        }
+        _keyframe_location(p_proxy, 1, player_init_pos, "CONSTANT")
+        _keyframe_rotation(p_proxy, 1, Euler((0.0, 0.0, 0.0), "XYZ"), "CONSTANT")
+        _keyframe_visibility(p_proxy, 1, True)
+
+    # Multi-stage background setup (keeps extra stages strictly inside preview_col)
+    unique_stages = []
+    for ph in director.phases:
+        if ph.stage and ph.stage not in unique_stages:
+            unique_stages.append(ph.stage)
+    default_stage = unique_stages[0] if unique_stages else ""
+
+    stage_objects = {}
+    if len(unique_stages) > 1:
+        for st_name in unique_stages:
+            stem = Path(st_name).stem
+            existing = game_scenes_col.objects.get(stem) if game_scenes_col else None
+            if existing is not None:
+                stage_objects[st_name] = existing
+            elif resource_root is not None:
+                st_col = _link_external_asset_collection(
+                    Path(resource_root) / "externals" / "game_data" / f"{st_name}.blend",
+                    expected_name=stem,
+                )
+                if st_col is not None:
+                    st_obj = bpy.data.objects.new(f"PRV_STAGE_{stem}", None)
+                    st_obj.instance_type = "COLLECTION"
+                    st_obj.instance_collection = st_col
+                    preview_col.objects.link(st_obj)
+                    stage_objects[st_name] = st_obj
+
+    def _apply_event(ev, ev_frame, stage_name, phase_end_f):
+        nonlocal audio_channel_cursor
+        if ev.op == "TeleportActor":
+            dest = _resolve_target_blender_pos(
+                ev.dest_mode,
+                ev.marker_obj,
+                ev.dest_actor,
+                ev.dest_actor,
+                ev.dest_position,
+                stage_name,
+                actor_states,
+                root_col,
+                stage_props_cache,
+                resource_root,
+            )
+            if dest is not None:
+                for tgt in _split_csv(ev.targets_csv):
+                    st = actor_states.get(tgt)
+                    if not st:
+                        continue
+                    if ev_frame > 1:
+                        _keyframe_location(st["proxy"], max(1, ev_frame - 1), st["pos"], "CONSTANT")
+                    st["pos"] = dest.copy()
+                    if ev.tri_flying != "KEEP":
+                        st["flying"] = ev.tri_flying == "TRUE"
+                    _keyframe_location(st["proxy"], ev_frame, st["pos"], "CONSTANT")
+        elif ev.op == "SetVisible":
+            vis = bool(ev.bool_value)
+            for tgt in _split_csv(ev.targets_csv):
+                st = actor_states.get(tgt)
+                if st:
+                    st["visible"] = vis
+                    _keyframe_visibility(st["proxy"], ev_frame, vis)
+        elif ev.op == "SetPlayerActive":
+            st = actor_states.get("player")
+            if st:
+                vis = bool(ev.bool_value)
+                st["visible"] = vis
+                _keyframe_visibility(st["proxy"], ev_frame, vis)
+        elif ev.op == "SpawnActor":
+            st = actor_states.get(ev.template_name)
+            if st:
+                if ev.marker_obj is not None:
+                    dest = _obj_world_pos(ev.marker_obj)
+                    if ev_frame > 1:
+                        _keyframe_location(st["proxy"], max(1, ev_frame - 1), st["pos"], "CONSTANT")
+                    st["pos"] = dest.copy()
+                    _keyframe_location(st["proxy"], ev_frame, st["pos"], "CONSTANT")
+                if not st["spawned"]:
+                    st["spawned"] = True
+                    st["visible"] = st["initial_visible"]
+                    _keyframe_visibility(st["proxy"], ev_frame, st["visible"])
+        elif ev.op == "DespawnActor":
+            tgt = ev.template_name or ev.targets_csv.strip()
+            st = actor_states.get(tgt)
+            if st:
+                st["spawned"] = False
+                st["visible"] = False
+                _keyframe_visibility(st["proxy"], ev_frame, False)
+        elif ev.op == "LookAt":
+            look_pos = _resolve_target_blender_pos(
+                ev.dest_mode,
+                ev.marker_obj,
+                ev.dest_actor,
+                ev.dest_actor,
+                ev.dest_position,
+                stage_name,
+                actor_states,
+                root_col,
+                stage_props_cache,
+                resource_root,
+            )
+            if look_pos is not None:
+                for tgt in _split_csv(ev.targets_csv):
+                    st = actor_states.get(tgt)
+                    if not st:
+                        continue
+                    dx = look_pos.x - st["pos"].x
+                    dy = look_pos.y - st["pos"].y
+                    if dx * dx + dy * dy > 1e-5:
+                        if ev_frame > 1:
+                            _keyframe_rotation(st["proxy"], max(1, ev_frame - 1), st["rot"], "CONSTANT")
+                        new_rot = st["rot"].copy()
+                        new_rot.z = _yaw_toward_blender_delta(dx, dy)
+                        st["rot"] = new_rot
+                        _keyframe_rotation(st["proxy"], ev_frame, new_rot, "CONSTANT")
+        elif ev.op == "PlayAudio":
+            bank = (ev.audio_bank_custom or "").strip() or ev.audio_bank
+            snd_path = scenario_properties.get_sound_bank_filepath(bank)
+            if snd_path:
+                _add_vse_sound_strip(
+                    scene,
+                    f"P{idx + 1}_E{ev_idx}_{bank.replace('/', '_')}",
+                    snd_path,
+                    ev_frame,
+                    ev.audio_volume,
+                    audio_channel_cursor,
+                    loop_end_frame=phase_end_f if ev.audio_loop else None,
+                )
+                audio_channel_cursor = min(30, audio_channel_cursor + 1)
+        elif ev.op == "PlayAudio3D" and audio_col:
+            sp_obj = audio_col.objects.get(ev.template_name)
+            if sp_obj and getattr(sp_obj, "scenario_object", None):
+                bank = (sp_obj.scenario_object.audio_bank_custom or "").strip() or sp_obj.scenario_object.audio_bank
+                snd_path = scenario_properties.get_sound_bank_filepath(bank)
+                if snd_path:
+                    _add_vse_sound_strip(
+                        scene,
+                        f"P{idx + 1}_3D_{ev.template_name}",
+                        snd_path,
+                        ev_frame,
+                        sp_obj.scenario_object.audio_volume,
+                        audio_channel_cursor,
+                        loop_end_frame=phase_end_f if sp_obj.scenario_object.audio_loop else None,
+                    )
+                    audio_channel_cursor = min(30, audio_channel_cursor + 1)
+        elif ev.op in ("SpawnFx", "SpawnLight") and fx_col:
+            fx_obj = fx_col.objects.get(ev.template_name)
+            if fx_obj:
+                _create_fx_preview_proxy(
+                    preview_col,
+                    f"P{idx + 1}_E{ev_idx}_{ev.template_name}",
+                    fx_obj,
+                    ev_frame,
+                    phase_end_f,
+                    fps,
+                    actor_states=actor_states,
+                    stage_name=stage_name,
+                    root_col=root_col,
+                    stage_props_cache=stage_props_cache,
+                    resource_root=resource_root,
+                )
+
+    prev_stage_name = default_stage
+    prev_active_actor_spawns = set()
     for idx, phase, start_f, end_f, dur in ranges:
+        stage_name = phase.stage or default_stage
         marker = scene.timeline_markers.new(name=f"[P{idx + 1}] {phase.phase_id}", frame=start_f)
 
-        # Active spawns (FX / Lights / Looping Audio)
+        # Clean up OnPhaseExit and OnStageClose actors matching ScenarioDirector lifecycle
+        cur_active_actor_spawns = {sp.template_name for sp in phase.active_spawns if sp.kind == "Actor"}
+        stage_changed = idx > 0 and stage_name != prev_stage_name
+        for aname, st in actor_states.items():
+            if not st["spawned"]:
+                continue
+            if stage_changed and st["cleanup"] in ("OnStageClose", "OnPhaseExit"):
+                st["spawned"] = False
+                st["visible"] = False
+                _keyframe_visibility(st["proxy"], start_f, False)
+            elif (
+                aname in prev_active_actor_spawns
+                and aname not in cur_active_actor_spawns
+                and st["cleanup"] == "OnPhaseExit"
+            ):
+                st["spawned"] = False
+                st["visible"] = False
+                _keyframe_visibility(st["proxy"], start_f, False)
+        prev_stage_name = stage_name
+        prev_active_actor_spawns = cur_active_actor_spawns
+
+        # Switch multi-stage backgrounds cleanly per phase
+        if len(stage_objects) > 1:
+            for st_key, st_obj in stage_objects.items():
+                _keyframe_visibility(st_obj, start_f, st_key == stage_name)
+
+        # Phase player visibility override
+        if phase.hide_player_mode in ("HIDE", "SHOW") and "player" in actor_states:
+            p_vis = phase.hide_player_mode == "SHOW"
+            actor_states["player"]["visible"] = p_vis
+            _keyframe_visibility(actor_states["player"]["proxy"], start_f, p_vis)
+
+        # Active spawns: actors & audio immediately; FX deferred after t=0 teleports
+        deferred_fx_spawns = []
         for sp in phase.active_spawns:
-            if sp.kind == "AudioLoop":
+            if sp.kind == "Actor":
+                st = actor_states.get(sp.template_name)
+                if st and not st["spawned"]:
+                    st["spawned"] = True
+                    st["visible"] = st["initial_visible"]
+                    _keyframe_visibility(st["proxy"], start_f, st["visible"])
+            elif sp.kind == "AudioLoop":
                 bank = (sp.audio_bank_custom or "").strip() or sp.audio_bank
                 snd_path = scenario_properties.get_sound_bank_filepath(bank)
                 if snd_path:
@@ -238,120 +909,465 @@ def sync_timeline_preview(context, root_col):
             elif sp.kind in ("Fx", "Light") and fx_col:
                 fx_obj = fx_col.objects.get(sp.template_name)
                 if fx_obj:
-                    _create_fx_preview_proxy(preview_col, f"P{idx + 1}_{sp.template_name}", fx_obj, start_f, end_f, fps)
+                    deferred_fx_spawns.append((sp, fx_obj))
 
-        # Tracks (Camera binding, ActorPath / ActorMove preview keyframes)
+        # 1. Fire at_sec == 0.0 events first (matches ScenarioDirector::enter_phase / update_active_phase)
+        sorted_events = sorted(enumerate(phase.events), key=lambda pair: pair[1].at_sec)
+        for ev_idx, ev in sorted_events:
+            if ev.at_sec <= 1e-5:
+                _apply_event(ev, start_f, stage_name, end_f)
+
+        # 2. Create FX/Light proxies after initial teleports are applied
+        for sp, fx_obj in deferred_fx_spawns:
+            _create_fx_preview_proxy(
+                preview_col,
+                f"P{idx + 1}_{sp.template_name}",
+                fx_obj,
+                start_f,
+                end_f,
+                fps,
+                actor_states=actor_states,
+                stage_name=stage_name,
+                root_col=root_col,
+                stage_props_cache=stage_props_cache,
+                resource_root=resource_root,
+            )
+
+        # 3. Tracks (Camera, ActorMove, ActorAction, ActorPath, ActorBlinkSwap)
         bound_cam = None
+        phase_completed_clips = {}
         for tr in phase.tracks:
+            t_start = start_f + int(round(float(tr.start_sec) * fps))
+            t_end = start_f + int(round(float(tr.end_sec) * fps)) if (tr.use_end_sec and tr.end_sec > tr.start_sec) else end_f
+            t_end = max(t_start + 1, t_end)
+
             if tr.kind == "Camera":
                 if tr.camera_object and tr.camera_object.type == "CAMERA":
+                    _configure_preview_camera(tr.camera_object.data)
                     bound_cam = tr.camera_object
                 else:
                     cam_data = bpy.data.cameras.new(f"PRV_CAM_{phase.phase_id}")
+                    _configure_preview_camera(cam_data)
                     cam_obj = bpy.data.objects.new(f"PRV_CAM_{phase.phase_id}", cam_data)
                     preview_col.objects.link(cam_obj)
+
                     if tr.pos_mode == "Fixed":
                         cam_obj.location = _engine_to_blender_pos(tr.pos_fixed)
                     elif tr.pos_mode == "Marker" and tr.pos_marker:
-                        cam_obj.location = tr.pos_marker.matrix_world.to_translation()
+                        cam_obj.location = _obj_world_pos(tr.pos_marker)
                     elif tr.pos_mode == "Lerp":
-                        p0 = tr.pos_marker.matrix_world.to_translation() if tr.pos_marker else _engine_to_blender_pos(tr.pos_fixed)
-                        p1 = tr.pos_to_marker.matrix_world.to_translation() if tr.pos_to_marker else _engine_to_blender_pos(tr.pos_to_fixed)
-                        cam_obj.location = p0
-                        cam_obj.keyframe_insert(data_path="location", frame=start_f)
-                        cam_obj.location = p1
-                        cam_obj.keyframe_insert(data_path="location", frame=end_f)
+                        p0 = _obj_world_pos(tr.pos_marker) if tr.pos_marker else _engine_to_blender_pos(tr.pos_fixed)
+                        p1 = _obj_world_pos(tr.pos_to_marker) if tr.pos_to_marker else _engine_to_blender_pos(tr.pos_to_fixed)
+                        span = max(1, t_end - t_start)
+                        sample_frames = list(range(t_start, t_end, 2)) + [t_end]
+                        for f in sample_frames:
+                            u = _eval_ease(tr.ease, (f - t_start) / span)
+                            _keyframe_location(cam_obj, f, p0.lerp(p1, u), "LINEAR")
                     elif tr.pos_mode == "Path" and tr.pos_path:
-                        con = cam_obj.constraints.new("FOLLOW_PATH")
-                        con.target = tr.pos_path
-                        con.use_fixed_location = True
-                        con.offset_factor = 0.0
-                        con.keyframe_insert(data_path="offset_factor", frame=start_f)
-                        con.offset_factor = 1.0
-                        con.keyframe_insert(data_path="offset_factor", frame=end_f)
+                        span = max(1, t_end - t_start)
+                        sample_frames = list(range(t_start, t_end, 2)) + [t_end]
+                        for f in sample_frames:
+                            u = _eval_ease(tr.ease, (f - t_start) / span)
+                            pt = _eval_curve_world_point(tr.pos_path, u)
+                            if pt is not None:
+                                _keyframe_location(cam_obj, f, pt, "LINEAR")
+                    elif tr.pos_mode == "ActorOffset":
+                        cam_obj.location = _engine_to_blender_pos(tr.pos_offset)
+                        st = actor_states.get(tr.pos_actor)
+                        if st:
+                            con = cam_obj.constraints.new("COPY_LOCATION")
+                            con.target = st["proxy"]
+                            con.use_offset = True
+
                     if tr.rot_mode == "FixedEuler":
-                        # Invert export conversion: engine (x,y,z) -> blender euler
                         cam_obj.rotation_euler = (
                             math.radians(90.0) - float(tr.rot_fixed[0]),
                             -float(tr.rot_fixed[2]),
                             -float(tr.rot_fixed[1]),
                         )
-                    elif tr.rot_mode in ("LookAtFixed", "LookAtLerp"):
+                    elif tr.rot_mode in ("LookAtFixed", "LookAtLerp", "LookAtActor", "LookAtPath"):
                         look_empty = bpy.data.objects.new(f"PRV_LOOK_{phase.phase_id}", None)
                         preview_col.objects.link(look_empty)
-                        l0 = tr.look_target_obj.matrix_world.to_translation() if tr.look_target_obj else _engine_to_blender_pos(tr.look_fixed)
-                        look_empty.location = l0
-                        if tr.rot_mode == "LookAtLerp":
-                            l1 = tr.look_target_to_obj.matrix_world.to_translation() if tr.look_target_to_obj else _engine_to_blender_pos(tr.look_to_fixed)
-                            look_empty.keyframe_insert(data_path="location", frame=start_f)
-                            look_empty.location = l1
-                            look_empty.keyframe_insert(data_path="location", frame=end_f)
+                        if tr.rot_mode == "LookAtFixed":
+                            look_empty.location = (
+                                _obj_world_pos(tr.look_target_obj)
+                                if tr.look_target_obj
+                                else _engine_to_blender_pos(tr.look_fixed)
+                            )
+                        elif tr.rot_mode == "LookAtLerp":
+                            l0 = _obj_world_pos(tr.look_target_obj) if tr.look_target_obj else _engine_to_blender_pos(tr.look_fixed)
+                            l1 = _obj_world_pos(tr.look_target_to_obj) if tr.look_target_to_obj else _engine_to_blender_pos(tr.look_to_fixed)
+                            span = max(1, t_end - t_start)
+                            sample_frames = list(range(t_start, t_end, 2)) + [t_end]
+                            for f in sample_frames:
+                                u = _eval_ease(tr.ease, (f - t_start) / span)
+                                _keyframe_location(look_empty, f, l0.lerp(l1, u), "LINEAR")
+                        elif tr.rot_mode == "LookAtActor":
+                            look_empty.location = _engine_to_blender_pos(tr.look_offset)
+                            st = actor_states.get(tr.look_actor)
+                            if st:
+                                con_loc = look_empty.constraints.new("COPY_LOCATION")
+                                con_loc.target = st["proxy"]
+                                con_loc.use_offset = True
+                        elif tr.rot_mode == "LookAtPath" and tr.look_path:
+                            span = max(1, t_end - t_start)
+                            sample_frames = list(range(t_start, t_end, 2)) + [t_end]
+                            for f in sample_frames:
+                                u = _eval_ease(tr.ease, (f - t_start) / span)
+                                pt = _eval_curve_world_point(tr.look_path, u)
+                                if pt is not None:
+                                    _keyframe_location(look_empty, f, pt, "LINEAR")
+
                         con = cam_obj.constraints.new("TRACK_TO")
                         con.target = look_empty
                         con.track_axis = "TRACK_NEGATIVE_Z"
                         con.up_axis = "UP_Y"
                     bound_cam = cam_obj
+
             elif tr.kind == "ActorMove" and tr.target_actor:
-                actor_obj = _find_actor_object(root_col, tr.target_actor)
-                if actor_obj:
-                    t_start = start_f + int(round(float(tr.start_sec) * fps))
-                    t_end = start_f + int(round(float(tr.end_sec) * fps)) if tr.use_end_sec else end_f
-                    dest_loc = None
-                    if tr.move_target_mode == "Marker" and tr.dest_marker:
-                        dest_loc = tr.dest_marker.matrix_world.to_translation()
-                    elif tr.move_target_mode == "Position":
-                        dest_loc = _engine_to_blender_pos(tr.dest_position)
-                    elif tr.move_target_mode == "Actor" and tr.dest_actor_name:
-                        other = _find_actor_object(root_col, tr.dest_actor_name)
-                        if other:
-                            dest_loc = other.matrix_world.to_translation()
+                st = actor_states.get(tr.target_actor)
+                if st:
+                    dest_loc = _resolve_target_blender_pos(
+                        tr.move_target_mode,
+                        tr.dest_marker,
+                        tr.dest_prop_name,
+                        tr.dest_actor_name,
+                        tr.dest_position,
+                        stage_name,
+                        actor_states,
+                        root_col,
+                        stage_props_cache,
+                        resource_root,
+                    )
                     if dest_loc is not None:
-                        actor_obj.keyframe_insert(data_path="location", frame=t_start)
-                        actor_obj.location = dest_loc
-                        actor_obj.keyframe_insert(data_path="location", frame=max(t_start + 1, t_end))
+                        cur_pos = st["pos"].copy()
+                        if tr.move_style in ("EngineMoveToTarget", "FlatGroundStep") and st["flying"]:
+                            dest_loc.z = cur_pos.z
+
+                        eff_speed = (
+                            (st["run_speed"] if tr.move_run else st["walk_speed"])
+                            if tr.move_style == "EngineMoveToTarget"
+                            else float(tr.move_speed)
+                        )
+                        if tr.move_style in ("EngineMoveToTarget", "FlatGroundStep") and st["flying"]:
+                            dist = (Vector((dest_loc.x, dest_loc.y, 0.0)) - Vector((cur_pos.x, cur_pos.y, 0.0))).length
+                        else:
+                            dist = (dest_loc - cur_pos).length
+
+                        max_end_sec = float(tr.end_sec) if (tr.use_end_sec and tr.end_sec > tr.start_sec) else dur
+                        window_sec = max(0.05, max_end_sec - float(tr.start_sec))
+                        travel_sec = max(0.05, max(0.0, dist - float(tr.arrival_radius)) / max(0.1, eff_speed))
+                        if travel_sec <= window_sec:
+                            actual_dest = dest_loc
+                            actual_dur = travel_sec
+                            arrived = True
+                        else:
+                            frac = window_sec / travel_sec
+                            actual_dest = cur_pos.lerp(dest_loc, frac)
+                            actual_dur = window_sec
+                            arrived = False
+
+                        t_arrive = max(t_start + 1, t_start + int(round(actual_dur * fps)))
+                        _keyframe_location(st["proxy"], t_start, cur_pos, "LINEAR")
+                        _keyframe_location(st["proxy"], t_arrive, actual_dest, "CONSTANT")
+
+                        dx = actual_dest.x - cur_pos.x
+                        dy = actual_dest.y - cur_pos.y
+                        if dx * dx + dy * dy > 0.0025:
+                            if t_start > 1:
+                                _keyframe_rotation(st["proxy"], max(1, t_start - 1), st["rot"], "CONSTANT")
+                            new_rot = st["rot"].copy()
+                            new_rot.z = _yaw_toward_blender_delta(dx, dy)
+                            st["rot"] = new_rot
+                            _keyframe_rotation(st["proxy"], t_start, new_rot, "CONSTANT")
+
+                        st["pos"] = actual_dest.copy()
+                        if arrived:
+                            if tr.clear_flying_on_arrive:
+                                st["flying"] = False
+                            if tr.hide_on_arrive or tr.despawn_on_arrive:
+                                st["visible"] = False
+                                if tr.despawn_on_arrive:
+                                    st["spawned"] = False
+                                _keyframe_visibility(st["proxy"], t_arrive, False)
+
+            elif tr.kind == "ActorAction" and tr.target_actor:
+                st = actor_states.get(tr.target_actor)
+                if st:
+                    clip_start_sec = float(tr.start_sec)
+                    if tr.after_clip_id.strip() and tr.after_clip_id.strip() in phase_completed_clips:
+                        clip_start_sec = max(
+                            clip_start_sec,
+                            phase_completed_clips[tr.after_clip_id.strip()] + float(tr.after_delay),
+                        )
+                    c_start_f = start_f + int(round(clip_start_sec * fps))
+
+                    start_bank = (tr.start_audio_custom or "").strip() or tr.start_audio_bank
+                    if start_bank:
+                        snd_path = scenario_properties.get_sound_bank_filepath(start_bank)
+                        if snd_path:
+                            _add_vse_sound_strip(
+                                scene,
+                                f"P{idx + 1}_ACT_{tr.clip_id or tr.target_actor}_S",
+                                snd_path,
+                                c_start_f,
+                                tr.start_audio_volume,
+                                audio_channel_cursor,
+                            )
+                            audio_channel_cursor = min(30, audio_channel_cursor + 1)
+
+                    if tr.start_look_mode != "None":
+                        look_pos = _resolve_target_blender_pos(
+                            tr.start_look_mode,
+                            tr.start_look_marker,
+                            tr.start_look_actor,
+                            tr.start_look_actor,
+                            [0.0, 0.0, 0.0],
+                            stage_name,
+                            actor_states,
+                            root_col,
+                            stage_props_cache,
+                            resource_root,
+                        )
+                        if look_pos is not None:
+                            dx = look_pos.x - st["pos"].x
+                            dy = look_pos.y - st["pos"].y
+                            if dx * dx + dy * dy > 1e-5:
+                                if c_start_f > 1:
+                                    _keyframe_rotation(st["proxy"], max(1, c_start_f - 1), st["rot"], "CONSTANT")
+                                new_rot = st["rot"].copy()
+                                new_rot.z = _yaw_toward_blender_delta(dx, dy)
+                                st["rot"] = new_rot
+                                _keyframe_rotation(st["proxy"], c_start_f, new_rot, "CONSTANT")
+
+                    clip_end_sec = clip_start_sec
+                    if tr.action_has_move:
+                        dest_loc = _resolve_target_blender_pos(
+                            tr.move_target_mode,
+                            tr.dest_marker,
+                            tr.dest_prop_name,
+                            tr.dest_actor_name,
+                            tr.dest_position,
+                            stage_name,
+                            actor_states,
+                            root_col,
+                            stage_props_cache,
+                            resource_root,
+                        )
+                        if dest_loc is not None:
+                            cur_pos = st["pos"].copy()
+                            if tr.move_style in ("EngineMoveToTarget", "FlatGroundStep") and st["flying"]:
+                                dest_loc.z = cur_pos.z
+                            eff_speed = (
+                                (st["run_speed"] if tr.move_run else st["walk_speed"])
+                                if tr.move_style == "EngineMoveToTarget"
+                                else float(tr.move_speed)
+                            )
+                            dist = (dest_loc - cur_pos).length
+                            max_end_sec = float(tr.end_sec) if (tr.use_end_sec and tr.end_sec > clip_start_sec) else dur
+                            if tr.use_duration_sec and tr.duration_sec > 0.0:
+                                max_end_sec = min(max_end_sec, clip_start_sec + float(tr.duration_sec))
+                            window_sec = max(0.05, max_end_sec - clip_start_sec)
+                            travel_sec = max(0.05, max(0.0, dist - float(tr.arrival_radius)) / max(0.1, eff_speed))
+                            if travel_sec <= window_sec:
+                                actual_dest = dest_loc
+                                actual_dur = travel_sec
+                                arrived = True
+                            else:
+                                frac = window_sec / travel_sec
+                                actual_dest = cur_pos.lerp(dest_loc, frac)
+                                actual_dur = window_sec
+                                arrived = False
+
+                            clip_end_sec = clip_start_sec + actual_dur
+                            c_arrive_f = max(c_start_f + 1, start_f + int(round(clip_end_sec * fps)))
+                            _keyframe_location(st["proxy"], c_start_f, cur_pos, "LINEAR")
+                            _keyframe_location(st["proxy"], c_arrive_f, actual_dest, "CONSTANT")
+
+                            dx = actual_dest.x - cur_pos.x
+                            dy = actual_dest.y - cur_pos.y
+                            if dx * dx + dy * dy > 0.0025:
+                                if c_start_f > 1:
+                                    _keyframe_rotation(st["proxy"], max(1, c_start_f - 1), st["rot"], "CONSTANT")
+                                new_rot = st["rot"].copy()
+                                new_rot.z = _yaw_toward_blender_delta(dx, dy)
+                                st["rot"] = new_rot
+                                _keyframe_rotation(st["proxy"], c_start_f, new_rot, "CONSTANT")
+
+                            st["pos"] = actual_dest.copy()
+                            if arrived:
+                                if tr.align_on_arrive == "PropSleepDirection":
+                                    new_rot = st["rot"].copy()
+                                    new_rot.z = _yaw_toward_blender_delta(0.0, -1.0)
+                                    st["rot"] = new_rot
+                                    _keyframe_rotation(st["proxy"], c_arrive_f, new_rot, "CONSTANT")
+                                if tr.arrive_look_mode != "None":
+                                    alook = _resolve_target_blender_pos(
+                                        tr.arrive_look_mode,
+                                        tr.arrive_look_marker,
+                                        tr.arrive_look_actor,
+                                        tr.arrive_look_actor,
+                                        [0.0, 0.0, 0.0],
+                                        stage_name,
+                                        actor_states,
+                                        root_col,
+                                        stage_props_cache,
+                                        resource_root,
+                                    )
+                                    if alook is not None:
+                                        adx = alook.x - st["pos"].x
+                                        ady = alook.y - st["pos"].y
+                                        if adx * adx + ady * ady > 1e-5:
+                                            new_rot = st["rot"].copy()
+                                            new_rot.z = _yaw_toward_blender_delta(adx, ady)
+                                            st["rot"] = new_rot
+                                            _keyframe_rotation(st["proxy"], c_arrive_f, new_rot, "CONSTANT")
+                                arrive_bank = (tr.arrive_audio_custom or "").strip() or tr.arrive_audio_bank
+                                if arrive_bank:
+                                    snd_path = scenario_properties.get_sound_bank_filepath(arrive_bank)
+                                    if snd_path:
+                                        _add_vse_sound_strip(
+                                            scene,
+                                            f"P{idx + 1}_ACT_{tr.clip_id or tr.target_actor}_A",
+                                            snd_path,
+                                            c_arrive_f,
+                                            tr.arrive_audio_volume,
+                                            audio_channel_cursor,
+                                        )
+                                        audio_channel_cursor = min(30, audio_channel_cursor + 1)
+                                if tr.clear_flying_on_arrive:
+                                    st["flying"] = False
+                                if tr.hide_on_arrive or tr.despawn_on_arrive:
+                                    st["visible"] = False
+                                    if tr.despawn_on_arrive:
+                                        st["spawned"] = False
+                                    _keyframe_visibility(st["proxy"], c_arrive_f, False)
+                    else:
+                        if tr.use_duration_sec and tr.duration_sec > 0.0:
+                            clip_end_sec = clip_start_sec + float(tr.duration_sec)
+                        elif tr.use_end_sec and tr.end_sec > clip_start_sec:
+                            clip_end_sec = float(tr.end_sec)
+                        elif tr.wait_action_done:
+                            clip_end_sec = clip_start_sec + 0.75
+
+                    if tr.clip_id.strip():
+                        phase_completed_clips[tr.clip_id.strip()] = clip_end_sec
+
+            elif tr.kind == "ActorPath" and tr.target_actor and tr.pos_path:
+                st = actor_states.get(tr.target_actor)
+                if st:
+                    span = max(1, t_end - t_start)
+                    sample_frames = list(range(t_start, t_end, 2)) + [t_end]
+                    last_pos = st["pos"].copy()
+                    last_rot = st["rot"].copy()
+                    for idx_f, f in enumerate(sample_frames):
+                        ratio = (f - t_start) / span
+                        local_sec = (f - start_f) / fps
+                        u = _eval_ease(tr.ease, ratio)
+                        base_pos = _eval_curve_world_point(tr.pos_path, u)
+                        if base_pos is None:
+                            continue
+                        hover_z = math.sin(local_sec * tr.hover_freq) * tr.hover_amp if tr.hover_amp > 0.0 else 0.0
+                        pos = base_pos + Vector((0.0, 0.0, hover_z))
+                        interp = "CONSTANT" if idx_f == len(sample_frames) - 1 else "LINEAR"
+                        _keyframe_location(st["proxy"], f, pos, interp)
+                        last_pos = pos
+                        if tr.spin_yaw_speed != 0.0 or tr.pitch_amp != 0.0:
+                            pitch = math.sin(local_sec * tr.pitch_freq) * tr.pitch_amp if tr.pitch_amp != 0.0 else 0.0
+                            yaw = local_sec * tr.spin_yaw_speed
+                            rot = Euler((-pitch, 0.0, -yaw), "XYZ")
+                            _keyframe_rotation(st["proxy"], f, rot, interp)
+                            last_rot = rot
+                    st["pos"] = last_pos
+                    st["rot"] = last_rot
+
+            elif tr.kind == "ActorBlinkSwap":
+                from_st = actor_states.get(tr.blink_from_actor)
+                to_st = actor_states.get(tr.blink_to_actor)
+                if from_st or to_st:
+                    span = max(1, t_end - t_start)
+                    sample_frames = list(range(t_start, t_end, 2)) + [t_end]
+                    for f in sample_frames:
+                        ratio = (f - t_start) / span
+                        show_to = ratio >= tr.blink_end_ratio or (math.sin(ratio * tr.blink_freq) >= 0.0)
+                        if from_st:
+                            from_st["visible"] = not show_to
+                            _keyframe_visibility(from_st["proxy"], f, not show_to)
+                        if to_st:
+                            to_st["visible"] = show_to
+                            _keyframe_visibility(to_st["proxy"], f, show_to)
+
+            elif tr.kind == "CustomTrack":
+                handler = tr.custom_handler
+                span = max(1, t_end - t_start)
+                if handler in ("rev_lift_off", "rev_hover", "rev_return_to_bed"):
+                    fam_names = ["player", "monkey_ewa", "monkey_koa", "aru", "ewa", "koa"]
+                    sample_frames = list(range(t_start, t_end, 3)) + [t_end]
+                    for name in fam_names:
+                        st = actor_states.get(name)
+                        if not st:
+                            continue
+                        base_pos = st["initial_pos"]
+                        for idx_f, f in enumerate(sample_frames):
+                            u = (f - t_start) / span
+                            interp = "CONSTANT" if idx_f == len(sample_frames) - 1 else "LINEAR"
+                            if handler == "rev_lift_off":
+                                s = u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+                                pos = base_pos + Vector((0.0, 0.0, 1.85 * s))
+                                rot = Euler((-math.pi * 0.5 * s, 0.0, 0.0), "XYZ")
+                            elif handler == "rev_hover":
+                                bob = math.sin(u * math.pi * 4.0) * 0.16
+                                pos = base_pos + Vector((0.0, 0.0, 1.85 + bob))
+                                rot = Euler((-math.pi * 0.5, 0.0, 0.0), "XYZ")
+                            else:
+                                s = 1.0 - (u * u * u * (u * (u * 6.0 - 15.0) + 10.0))
+                                pos = base_pos + Vector((0.0, 0.0, 1.85 * s))
+                                rot = Euler((-math.pi * 0.5 * s, 0.0, 0.0), "XYZ")
+                            _keyframe_location(st["proxy"], f, pos, interp)
+                            _keyframe_rotation(st["proxy"], f, rot, interp)
+                            st["pos"] = pos
+                            st["rot"] = rot
+                elif handler == "day1_abduct_aliens":
+                    ufo_st = actor_states.get("ufo")
+                    target_z = ufo_st["pos"].z if ufo_st else 15.0
+                    for aname in ("alien_alpha", "alien_beta"):
+                        st = actor_states.get(aname)
+                        if st:
+                            start_pos = st["pos"].copy()
+                            end_pos = Vector((start_pos.x, start_pos.y, target_z))
+                            _keyframe_location(st["proxy"], t_start, start_pos, "LINEAR")
+                            _keyframe_location(st["proxy"], t_end, end_pos, "CONSTANT")
+                            _keyframe_visibility(st["proxy"], t_end, False)
+                            st["pos"] = end_pos
+                            st["visible"] = False
+                elif handler in ("day1_gather_around", "intro_gather_hunger"):
+                    fam = [n for n in ("player", "ewa", "koa", "monkey_ewa", "monkey_koa") if n in actor_states]
+                    if fam:
+                        center = sum((actor_states[n]["pos"] for n in fam), Vector((0.0, 0.0, 0.0))) / len(fam)
+                        for n in fam:
+                            st = actor_states[n]
+                            delta = center - st["pos"]
+                            delta.z = 0.0
+                            if delta.length > 1.0:
+                                dest = st["pos"] + delta.normalized() * (delta.length - 1.0)
+                            else:
+                                dest = st["pos"].copy()
+                            _keyframe_location(st["proxy"], t_start, st["pos"], "LINEAR")
+                            _keyframe_location(st["proxy"], t_end, dest, "CONSTANT")
+                            st["pos"] = dest
+
+        # 4. Fire remaining timed events (at_sec > 0)
+        for ev_idx, ev in sorted_events:
+            if ev.at_sec > 1e-5:
+                ev_frame = start_f + int(round(float(ev.at_sec) * fps))
+                _apply_event(ev, ev_frame, stage_name, end_f)
 
         if bound_cam:
             marker.camera = bound_cam
             if idx == 0:
                 scene.camera = bound_cam
 
-        # Timed Events (Audio VSE strips, FX proxies, visibility)
-        for ev_idx, ev in enumerate(phase.events):
-            ev_frame = start_f + int(round(float(ev.at_sec) * fps))
-            if ev.op == "PlayAudio":
-                bank = (ev.audio_bank_custom or "").strip() or ev.audio_bank
-                snd_path = scenario_properties.get_sound_bank_filepath(bank)
-                if snd_path:
-                    _add_vse_sound_strip(
-                        scene,
-                        f"P{idx + 1}_E{ev_idx}_{bank.replace('/', '_')}",
-                        snd_path,
-                        ev_frame,
-                        ev.audio_volume,
-                        audio_channel_cursor,
-                        loop_end_frame=end_f if ev.audio_loop else None,
-                    )
-                    audio_channel_cursor = min(30, audio_channel_cursor + 1)
-            elif ev.op == "PlayAudio3D" and audio_col:
-                sp_obj = audio_col.objects.get(ev.template_name)
-                if sp_obj and getattr(sp_obj, "scenario_object", None):
-                    bank = (sp_obj.scenario_object.audio_bank_custom or "").strip() or sp_obj.scenario_object.audio_bank
-                    snd_path = scenario_properties.get_sound_bank_filepath(bank)
-                    if snd_path:
-                        _add_vse_sound_strip(
-                            scene,
-                            f"P{idx + 1}_3D_{ev.template_name}",
-                            snd_path,
-                            ev_frame,
-                            sp_obj.scenario_object.audio_volume,
-                            audio_channel_cursor,
-                            loop_end_frame=end_f if sp_obj.scenario_object.audio_loop else None,
-                        )
-                        audio_channel_cursor = min(30, audio_channel_cursor + 1)
-            elif ev.op in ("SpawnFx", "SpawnLight") and fx_col:
-                fx_obj = fx_col.objects.get(ev.template_name)
-                if fx_obj:
-                    _create_fx_preview_proxy(preview_col, f"P{idx + 1}_E{ev_idx}_{ev.template_name}", fx_obj, ev_frame, end_f, fps)
+    scene.frame_set(1)
 
 
 def _draw_scenario_hud():
@@ -458,6 +1474,19 @@ class SCENARIO_OT_sync_preview(Operator):
             return {"CANCELLED"}
         sync_timeline_preview(context, col)
         self.report({"INFO"}, f"Synced timeline preview for '{col.name}'")
+        return {"FINISHED"}
+
+
+class SCENARIO_OT_clear_preview(Operator):
+    bl_idname = "scenario_director.clear_preview"
+    bl_label = "Clear Preview"
+    bl_description = "Remove preview proxies, timeline markers, and VSE strips, restoring source objects"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        col = scenario_properties.find_scenario_collection(context)
+        _clear_preview_artifacts(context.scene, col)
+        self.report({"INFO"}, "Cleared scenario timeline preview")
         return {"FINISHED"}
 
 
@@ -640,13 +1669,25 @@ class SCENARIO_UL_phases(UIList):
 
 class SCENARIO_UL_tracks(UIList):
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname):
-        detail = item.target_actor if item.kind in ("ActorMove", "ActorPath") else item.pos_mode
+        if item.kind in ("ActorMove", "ActorPath"):
+            detail = item.target_actor
+        elif item.kind == "ActorAction":
+            detail = f"{item.target_actor} ({item.clip_id})" if item.clip_id else item.target_actor
+        elif item.kind == "CustomTrack":
+            detail = item.custom_handler
+        else:
+            detail = item.pos_mode
         layout.label(text=f"[{item.kind}] {detail}", icon="ANIM")
 
 
 class SCENARIO_UL_events(UIList):
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname):
-        target = item.audio_bank_custom or item.audio_bank or item.template_name or item.targets_csv
+        if item.op == "CallHook":
+            target = item.hook_name
+        elif item.op == "CameraShake":
+            target = f"{item.shake_duration:.2f}s"
+        else:
+            target = item.audio_bank_custom or item.audio_bank or item.template_name or item.targets_csv
         layout.label(text=f"{item.at_sec:.2f}s | {item.op} {target}", icon="KEYFRAME")
 
 
@@ -678,6 +1719,7 @@ class SCENARIO_PT_director(Panel):
         act = layout.row(align=True)
         act.operator("scenario_director.quick_export", text="Quick Export (.data)", icon="EXPORT")
         act.operator("scenario_director.sync_preview", text="Sync Timeline", icon="PLAY")
+        act.operator("scenario_director.clear_preview", text="", icon="X")
         layout.operator("scenario_director.toggle_hud", text="Toggle Viewport HUD", icon="INFO")
 
         # Quick add 3D helper objects
@@ -697,6 +1739,7 @@ class SCENARIO_PT_director(Panel):
         box_cfg.prop(d, "fps")
         box_cfg.prop(d, "next_scenario_on_end")
         box_cfg.prop(d, "restore_player_on_end")
+        box_cfg.prop(d, "keep_fade_out_on_end")
 
         # Phases
         layout.label(text="Phases")
@@ -779,6 +1822,72 @@ class SCENARIO_PT_director(Panel):
                 tbox.prop(tr, "clear_flying_on_arrive")
                 tbox.prop(tr, "hide_on_arrive")
                 tbox.prop(tr, "despawn_on_arrive")
+            elif tr.kind == "ActorAction":
+                tbox.prop(tr, "clip_id")
+                tbox.prop(tr, "target_actor")
+                tbox.prop(tr, "start_sec")
+                tbox.prop(tr, "after_clip_id")
+                if tr.after_clip_id.strip():
+                    tbox.prop(tr, "after_delay")
+                tbox.prop(tr, "use_duration_sec")
+                if tr.use_duration_sec:
+                    tbox.prop(tr, "duration_sec")
+                tbox.prop(tr, "use_end_sec")
+                if tr.use_end_sec:
+                    tbox.prop(tr, "end_sec")
+                tbox.prop(tr, "wait_action_done")
+                tbox.prop(tr, "action_has_move")
+                if tr.action_has_move:
+                    mbox = tbox.box()
+                    mbox.label(text="Movement")
+                    mbox.prop(tr, "move_target_mode")
+                    if tr.move_target_mode == "Marker":
+                        mbox.prop(tr, "dest_marker")
+                    elif tr.move_target_mode == "Prop":
+                        mbox.prop(tr, "dest_prop_name")
+                    elif tr.move_target_mode in ("Actor", "ActorInitialPos"):
+                        mbox.prop(tr, "dest_actor_name")
+                    else:
+                        mbox.prop(tr, "dest_position")
+                    mbox.prop(tr, "move_style")
+                    mbox.prop(tr, "move_speed")
+                    mbox.prop(tr, "move_run")
+                    mbox.prop(tr, "arrival_radius")
+                    mbox.prop(tr, "snap_on_arrive")
+                    mbox.prop(tr, "align_on_arrive")
+                    mbox.prop(tr, "hide_on_arrive")
+                    mbox.prop(tr, "min_gap_actor")
+                    if tr.min_gap_actor.strip():
+                        mbox.prop(tr, "min_gap_distance")
+                sbox = tbox.box()
+                sbox.label(text="On Start (Anim + 3D Audio)")
+                sbox.prop(tr, "start_action")
+                sbox.prop(tr, "start_jump")
+                sbox.prop(tr, "start_audio_bank")
+                sbox.prop(tr, "start_audio_custom")
+                sbox.prop(tr, "start_look_mode")
+                if tr.start_look_mode in ("Actor", "Prop"):
+                    sbox.prop(tr, "start_look_actor")
+                elif tr.start_look_mode == "Marker":
+                    sbox.prop(tr, "start_look_marker")
+                sbox.prop(tr, "start_face")
+                sbox.prop(tr, "start_emoji_1")
+                sbox.prop(tr, "start_emoji_2")
+                if tr.action_has_move:
+                    abox = tbox.box()
+                    abox.label(text="On Arrive (Anim + 3D Audio)")
+                    abox.prop(tr, "arrive_action")
+                    abox.prop(tr, "arrive_jump")
+                    abox.prop(tr, "arrive_audio_bank")
+                    abox.prop(tr, "arrive_audio_custom")
+                    abox.prop(tr, "arrive_look_mode")
+                    if tr.arrive_look_mode in ("Actor", "Prop"):
+                        abox.prop(tr, "arrive_look_actor")
+                    elif tr.arrive_look_mode == "Marker":
+                        abox.prop(tr, "arrive_look_marker")
+                    abox.prop(tr, "arrive_face")
+                    abox.prop(tr, "arrive_emoji_1")
+                    abox.prop(tr, "arrive_emoji_2")
             elif tr.kind == "ActorPath":
                 tbox.prop(tr, "target_actor")
                 tbox.prop(tr, "pos_path")
@@ -795,6 +1904,13 @@ class SCENARIO_PT_director(Panel):
             elif tr.kind == "ActorBlinkSwap":
                 tbox.prop(tr, "blink_from_actor")
                 tbox.prop(tr, "blink_to_actor")
+            elif tr.kind == "CustomTrack":
+                tbox.prop(tr, "custom_handler")
+                tbox.prop(tr, "start_sec")
+                tbox.prop(tr, "use_end_sec")
+                if tr.use_end_sec:
+                    tbox.prop(tr, "end_sec")
+                tbox.prop(tr, "custom_params_json")
 
         # Timed Events
         ebox = layout.box()
@@ -850,6 +1966,11 @@ class SCENARIO_PT_director(Panel):
                 ebox.prop(ev, "hour")
             elif ev.op == "RequestStage":
                 ebox.prop(ev, "stage_name")
+            elif ev.op == "CallHook":
+                ebox.prop(ev, "hook_name")
+                ebox.prop(ev, "hook_params_json")
+            elif ev.op == "CameraShake":
+                ebox.prop(ev, "shake_duration")
 
 
 class SCENARIO_PT_object_inspector(Panel):
@@ -934,6 +2055,7 @@ EDITOR_CLASSES = (
     SCENARIO_OT_init_new,
     SCENARIO_OT_refresh_catalog,
     SCENARIO_OT_sync_preview,
+    SCENARIO_OT_clear_preview,
     SCENARIO_OT_toggle_hud,
     SCENARIO_OT_quick_export,
     SCENARIO_OT_add_helper_object,

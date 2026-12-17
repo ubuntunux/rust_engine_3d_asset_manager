@@ -14,9 +14,15 @@ def _convert_axis(vec):
     return [float(vec[0]), float(vec[2]), float(vec[1])]
 
 
-def _convert_location(obj):
+def _obj_world_pos(obj):
     loc = obj.matrix_world.to_translation()
-    return _convert_axis(loc)
+    if obj.parent is None and loc.length < 1e-6 < obj.location.length:
+        return obj.location.copy()
+    return loc
+
+
+def _convert_location(obj):
+    return _convert_axis(_obj_world_pos(obj))
 
 
 def _convert_rotation(obj, rx=0.0, ry=0.0, rz=0.0):
@@ -208,6 +214,93 @@ def _export_track(track):
             item["_min_gap_distance"] = float(track.min_gap_distance)
         return item
 
+    if kind == "ActorAction":
+        def _export_beat(prefix):
+            action_val = getattr(track, f"{prefix}_action")
+            jump_val = bool(getattr(track, f"{prefix}_jump"))
+            audio_val = _resolve_bank_name(
+                getattr(track, f"{prefix}_audio_bank"),
+                getattr(track, f"{prefix}_audio_custom"),
+            )
+            look_mode = getattr(track, f"{prefix}_look_mode")
+            face_val = getattr(track, f"{prefix}_face")
+            icons = [e for e in (getattr(track, f"{prefix}_emoji_1"), getattr(track, f"{prefix}_emoji_2")) if e]
+            if not action_val and not jump_val and not audio_val and look_mode == "None" and not face_val and not icons:
+                return None
+            beat = OrderedDict()
+            if action_val:
+                beat["_action"] = action_val
+                beat["_action_speed"] = float(getattr(track, f"{prefix}_action_speed"))
+            if jump_val:
+                beat["_jump"] = True
+            if audio_val:
+                beat["_audio_bank"] = audio_val
+                beat["_audio_volume"] = float(getattr(track, f"{prefix}_audio_volume"))
+            if look_mode != "None":
+                look_actor_prop = getattr(track, f"{prefix}_look_actor")
+                look_marker = getattr(track, f"{prefix}_look_marker")
+                beat["_look_at"] = _export_move_target(
+                    look_mode, look_marker, look_actor_prop, look_actor_prop, [0.0, 0.0, 0.0]
+                )
+            if face_val:
+                beat["_face"] = face_val
+                beat["_face_duration"] = float(getattr(track, f"{prefix}_face_duration"))
+            if icons:
+                beat["_bubble_icons"] = icons
+                beat["_bubble_duration"] = float(getattr(track, f"{prefix}_bubble_duration"))
+                beat["_bubble_icon_size"] = 54.0
+            return beat
+
+        item = OrderedDict({
+            "_kind": "ActorAction",
+            "_target": track.target_actor,
+            "_start": float(track.start_sec),
+        })
+        if track.clip_id.strip():
+            item["_clip_id"] = track.clip_id.strip()
+        if track.use_end_sec:
+            item["_end"] = float(track.end_sec)
+        if track.use_duration_sec and track.duration_sec > 0.0:
+            item["_duration"] = float(track.duration_sec)
+        if track.after_clip_id.strip():
+            item["_after_clip_id"] = track.after_clip_id.strip()
+            if track.after_delay > 0.0:
+                item["_after_delay"] = float(track.after_delay)
+        if track.action_has_move:
+            item["_destination"] = _export_move_target(
+                track.move_target_mode,
+                track.dest_marker,
+                track.dest_prop_name,
+                track.dest_actor_name,
+                track.dest_position,
+            )
+            item["_style"] = track.move_style
+            item["_speed"] = float(track.move_speed)
+            item["_run"] = bool(track.move_run)
+            item["_arrival_radius"] = float(track.arrival_radius)
+            if track.snap_on_arrive:
+                item["_snap_on_arrive"] = True
+            if track.align_on_arrive != "None":
+                item["_align_on_arrive"] = track.align_on_arrive
+            if track.clear_flying_on_arrive:
+                item["_clear_flying_on_arrive"] = True
+            if track.hide_on_arrive:
+                item["_hide_on_arrive"] = True
+            if track.despawn_on_arrive:
+                item["_despawn_on_arrive"] = True
+            if track.min_gap_actor.strip():
+                item["_min_gap_actor"] = track.min_gap_actor.strip()
+                item["_min_gap_distance"] = float(track.min_gap_distance)
+        if track.wait_action_done:
+            item["_wait_action_done"] = True
+        start_beat = _export_beat("start")
+        if start_beat is not None:
+            item["_on_start"] = start_beat
+        arrive_beat = _export_beat("arrive")
+        if arrive_beat is not None:
+            item["_on_arrive"] = arrive_beat
+        return item
+
     if kind == "ActorPath":
         item = OrderedDict({
             "_kind": "ActorPath",
@@ -248,6 +341,23 @@ def _export_track(track):
             "_to_actor": track.blink_to_actor,
             "_blink_end_ratio": float(track.blink_end_ratio),
             "_blink_freq": float(track.blink_freq),
+        })
+
+    if kind == "CustomTrack":
+        params = {}
+        raw_params = (track.custom_params_json or "").strip()
+        if raw_params:
+            try:
+                params = json.loads(raw_params)
+            except Exception:
+                params = {}
+        return OrderedDict({
+            "_kind": "CustomTrack",
+            "_id": track.name,
+            "_handler": track.custom_handler,
+            "_start": float(track.start_sec),
+            "_end": float(track.end_sec) if track.use_end_sec else 0.0,
+            "_params": params,
         })
 
     return None
@@ -326,6 +436,18 @@ def _export_event(ev):
             payload["_duration"] = float(ev.duration_sec)
     elif op == "RequestStage":
         payload["_game_scene_data_name"] = ev.stage_name
+    elif op == "CallHook":
+        payload["_hook"] = ev.hook_name
+        params = {}
+        raw_params = (ev.hook_params_json or "").strip()
+        if raw_params:
+            try:
+                params = json.loads(raw_params)
+            except Exception:
+                params = {}
+        payload["_params"] = params
+    elif op == "CameraShake":
+        payload["_duration"] = float(ev.shake_duration)
 
     return OrderedDict({"_at": float(ev.at_sec), "_op": payload})
 
@@ -335,6 +457,12 @@ def build_scenario_director_dict(asset_collection, asset_info_cls):
     director_props = getattr(asset_collection, "scenario_director", None)
     if director_props is None or not director_props.enabled:
         return None
+
+    try:
+        if bpy.context and getattr(bpy.context, "view_layer", None):
+            bpy.context.view_layer.update()
+    except Exception:
+        pass
 
     markers = OrderedDict()
     markers_col = _get_subcollection(asset_collection, "_markers")
@@ -577,6 +705,7 @@ def build_scenario_director_dict(asset_collection, asset_info_cls):
         "_play_scenario_mode": bool(director_props.play_scenario_mode),
         "_fps": float(director_props.fps),
         "_restore_player_on_end": bool(director_props.restore_player_on_end),
+        "_keep_fade_out_on_end": bool(director_props.keep_fade_out_on_end),
         "_markers": markers,
         "_paths": paths,
         "_spawn_templates": OrderedDict({
