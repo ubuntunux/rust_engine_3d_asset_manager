@@ -583,6 +583,8 @@ class AssetExportManager:
                         if child.users_collection:
                             if child.users_collection[0].name == '_collision':
                                 scene_object_type = "Collision"
+                            elif child.users_collection[0].name == '_camera_collision':
+                                scene_object_type = "CameraCollision"
                             elif child.users_collection[0].name == '_no_collision':
                                 scene_object_type = "NoCollision"
                             elif child.users_collection[0].name == '_terrain':
