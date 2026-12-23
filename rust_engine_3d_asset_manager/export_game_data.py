@@ -422,25 +422,70 @@ class AssetExportManager:
                 "_max": self.convert_axis(default_pos_max)
             })
 
-            # collision
+            # collision (single legacy _collision + optional compound _collisions)
             collision = OrderedDict({
                 "_collision_type": "NONE",
                 "_location": [0, 0, 0],
                 "_extents": [0.5, 0.5, 0.5]
             })
+            compound_collisions = []
 
             # sockets
             sockets = OrderedDict()
 
             # extra objects
+            collision_objects = sorted(
+                [obj for obj in asset.objects if obj.name.startswith('COLLISION')],
+                key=lambda o: o.name,
+            )
+            has_primary_collision = False
+            for obj in collision_objects:
+                pos_min = obj.location - obj.dimensions * 0.5
+                pos_max = obj.location + obj.dimensions * 0.5
+                location = (pos_max + pos_min) * 0.5
+                name_lower = obj.name.lower()
+                if 'convex' in name_lower:
+                    col_type = 'CONVEX_HULL'
+                elif 'capsule' in name_lower or obj.display_bounds_type == 'CAPSULE':
+                    col_type = 'CAPSULE'
+                elif obj.display_bounds_type in ['CYLINDER', 'SPHERE']:
+                    col_type = obj.display_bounds_type
+                else:
+                    col_type = 'BOX'
+                rot = self.convert_asset_rotation(obj)
+                extents = self.convert_axis(obj.dimensions * 0.5)
+                loc = self.convert_axis(location)
+                is_secondary = ('_canopy' in name_lower) or ('_branch' in name_lower)
+                entry = OrderedDict({
+                    "_collision_type": col_type,
+                    "_location": loc,
+                    "_rotation": rot,
+                    "_extents": extents,
+                    "_collision_layer": 12 if is_secondary else 13,
+                    "_collision_mask": 12 if is_secondary else 0xFFFFFFFF,
+                })
+                compound_collisions.append(entry)
+                if not has_primary_collision and not is_secondary:
+                    collision['_collision_type'] = col_type if col_type in ['BOX', 'CYLINDER', 'SPHERE'] else 'CYLINDER'
+                    collision['_location'] = loc
+                    collision['_extents'] = extents
+                    has_primary_collision = True
+            if not has_primary_collision and compound_collisions:
+                first = compound_collisions[0]
+                col_type = first['_collision_type']
+                collision['_collision_type'] = col_type if col_type in ['BOX', 'CYLINDER', 'SPHERE'] else 'CYLINDER'
+                collision['_location'] = first['_location']
+                collision['_extents'] = first['_extents']
+
+            use_compound = len(compound_collisions) > 1 or any(
+                c['_collision_type'] in ['CAPSULE', 'CONVEX_HULL']
+                or any(abs(v) > 1e-4 for v in c['_rotation'])
+                for c in compound_collisions
+            )
+
             for obj in asset.objects:
                 if obj.name.startswith('COLLISION'):
-                    pos_min = obj.location - obj.dimensions * 0.5
-                    pos_max = obj.location + obj.dimensions * 0.5
-                    location = (pos_max + pos_min) * 0.5
-                    collision['_collision_type'] = obj.display_bounds_type if obj.display_bounds_type in ['CYLINDER', 'SPHERE'] else 'BOX'
-                    collision['_location'] = self.convert_axis(location)
-                    collision['_extents'] = self.convert_axis(obj.dimensions * 0.5)
+                    continue
                 elif obj.name.startswith('BOUND_BOX'):
                     pos_min = obj.location - obj.dimensions * 0.5
                     pos_max = obj.location + obj.dimensions * 0.5
@@ -496,6 +541,8 @@ class AssetExportManager:
                 "_collision": collision,
                 "_sockets": sockets
             })
+            if use_compound:
+                model_info["_collisions"] = compound_collisions
             export_model_filepath = asset_info.get_asset_filepath(self.resource_path, '.model')
             self.write_to_file('export model', model_info, export_model_filepath)
 
