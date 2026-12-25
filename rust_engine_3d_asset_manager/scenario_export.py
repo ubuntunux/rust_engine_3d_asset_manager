@@ -248,7 +248,7 @@ def _export_track(track):
             if icons:
                 beat["_bubble_icons"] = icons
                 beat["_bubble_duration"] = float(getattr(track, f"{prefix}_bubble_duration"))
-                beat["_bubble_icon_size"] = 54.0
+                beat["_bubble_icon_size"] = 74.0 if len(icons) == 1 else 64.0
             return beat
 
         item = OrderedDict({
